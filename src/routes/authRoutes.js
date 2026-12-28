@@ -4,11 +4,11 @@ import { createSignInClient, supabaseAdmin } from '../config/database.js';
 import { MIN_PASSWORD_LENGTH, OTP_EXPIRY_SECONDS } from '../config/constants.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
 import { auth } from '../middleware/auth.js';
-import { authFloodLimit, loginLimit, otpEmailLimit } from '../middleware/rateLimits.js';
+import { authFloodLimit, loginLimit } from '../middleware/rateLimits.js';
 import {
   getRole, getSuperadminProblem, getUserByEmail, isValidEmail, normalizeEmail,
 } from '../services/authService.js';
-import { sendOtpEmail } from '../services/emailService.js';
+import { sendEmailChangedNotice, sendOtpEmail } from '../services/emailService.js';
 import {
   checkCode, consumeVerification, createVerification, getVerification, replaceCode,
 } from '../services/verificationStore.js';
@@ -23,6 +23,8 @@ const MAX_AVATAR_MB = 1;
 
 const devCode = (code) =>
   String(process.env.EXPOSE_DEV_OTP || '').toLowerCase() === 'true' ? { devCode: code } : {};
+
+const TOO_MANY_CODES = 'Too many codes requested. Please try again in 15 minutes.';
 
 const passwordProblem = (password) =>
   typeof password !== 'string' || password.length < MIN_PASSWORD_LENGTH
@@ -61,7 +63,7 @@ router.get('/email-available', authFloodLimit, asyncHandler(async (req, res) => 
 
 // Start registration: create pending registration and send OTP.
 // Everyone signs up as a customer; turf owners are given their role by the platform.
-router.post('/register/start', authFloodLimit, otpEmailLimit, asyncHandler(async (req, res) => {
+router.post('/register/start', authFloodLimit, asyncHandler(async (req, res) => {
   const { name, phone, password } = req.body || {};
   const email = normalizeEmail(req.body?.email);
   if (typeof name !== 'string' || !name.trim() || !email || !password) {
@@ -75,6 +77,7 @@ router.post('/register/start', authFloodLimit, otpEmailLimit, asyncHandler(async
   const code = generateOtpCode();
   const pending = { name: name.trim().slice(0, 100), email, phone: phone ? String(phone).slice(0, 20) : null, password };
   const transactionId = await createVerification('registration', pending, code);
+  if (!transactionId) return res.status(429).json({ message: TOO_MANY_CODES });
   if (!(await emailCode(res, email, code))) return;
   res.status(201).json({ transactionId, email, expiresInSeconds: OTP_EXPIRY_SECONDS, ...devCode(code) });
 }));
@@ -121,12 +124,12 @@ const resendCode = (kind) => asyncHandler(async (req, res) => {
   if (!pending) return res.status(404).json({ message: 'This request has expired. Please start again.' });
 
   const code = generateOtpCode();
-  await replaceCode(transactionId, code);
+  if (!(await replaceCode(pending, code))) return res.status(429).json({ message: TOO_MANY_CODES });
   if (!(await emailCode(res, pending.payload.email, code))) return;
   res.json({ expiresInSeconds: OTP_EXPIRY_SECONDS, ...devCode(code) });
 });
-router.post('/register/resend', authFloodLimit, otpEmailLimit, resendCode('registration'));
-router.post('/forgot-password/resend', authFloodLimit, otpEmailLimit, resendCode('password_reset'));
+router.post('/register/resend', authFloodLimit, resendCode('registration'));
+router.post('/forgot-password/resend', authFloodLimit, resendCode('password_reset'));
 
 // Login
 router.post('/login', authFloodLimit, loginLimit, asyncHandler(async (req, res) => {
@@ -148,13 +151,14 @@ router.post('/login', authFloodLimit, loginLimit, asyncHandler(async (req, res) 
 }));
 
 // Start forgot password: create pending reset and send OTP
-router.post('/forgot-password', authFloodLimit, otpEmailLimit, asyncHandler(async (req, res) => {
+router.post('/forgot-password', authFloodLimit, asyncHandler(async (req, res) => {
   const email = normalizeEmail(req.body?.email);
   if (!email) return res.status(400).json({ message: 'Missing email' });
   if (!(await getUserByEmail(email))) return res.status(404).json({ message: 'No account found with that email' });
 
   const code = generateOtpCode();
   const transactionId = await createVerification('password_reset', { email }, code);
+  if (!transactionId) return res.status(429).json({ message: TOO_MANY_CODES });
   if (!(await emailCode(res, email, code))) return;
   res.status(201).json({ transactionId, email, expiresInSeconds: OTP_EXPIRY_SECONDS, ...devCode(code) });
 }));
@@ -173,6 +177,7 @@ router.post('/forgot-password/verify', authFloodLimit, asyncHandler(async (req, 
 
   const { email } = payload;
   const resetToken = await createVerification('reset_token', { email });
+  if (!resetToken) return res.status(429).json({ message: TOO_MANY_CODES });
   res.json({ resetToken, email, expiresInSeconds: OTP_EXPIRY_SECONDS });
 }));
 
@@ -252,13 +257,9 @@ router.put('/me', auth(), asyncHandler(async (req, res) => {
     changes.profile_pic = body.avatar || null;
   }
 
-  // The email goes first: it is the only change that can be refused
-  const email = normalizeEmail(body.email);
-  if (body.email !== undefined && email !== normalizeEmail(req.user.email)) {
-    if (!isValidEmail(email)) return res.status(400).json({ message: 'Invalid email address' });
-    const { error } = await supabaseAdmin.auth.admin.updateUserById(userId, { email, email_confirm: true });
-    if (error) return res.status(400).json({ message: error.message });
-    changes.email = email;
+  // The email is how the account is recovered, so changing it needs a code (below)
+  if (body.email !== undefined && normalizeEmail(body.email) !== normalizeEmail(req.user.email)) {
+    return res.status(400).json({ message: 'Please use "Change email" to change your email address' });
   }
 
   const changedFields = Object.keys(changes);
@@ -266,12 +267,55 @@ router.put('/me', auth(), asyncHandler(async (req, res) => {
     const { error } = await supabaseAdmin.from('profiles').update(changes).eq('id', userId);
     if (error) throw error;
     await appendUserActivity(userId, {
-      type: changes.email ? 'email_update' : 'profile_update',
-      message: changes.email ? 'Updated account email' : 'Updated profile information',
+      type: 'profile_update',
+      message: 'Updated profile information',
       details: { fields: changedFields },
     });
   }
   res.json({ message: 'Profile updated successfully', profile: await loadUser(userId) });
+}));
+
+// Start an email change: check the password and send a code to the new address
+router.post('/me/email', authFloodLimit, auth(), asyncHandler(async (req, res) => {
+  const email = normalizeEmail(req.body?.email);
+  const { currentPassword } = req.body || {};
+  if (!isValidEmail(email)) return res.status(400).json({ message: 'Invalid email address' });
+  if (typeof currentPassword !== 'string' || !currentPassword) {
+    return res.status(400).json({ message: 'Current password is required' });
+  }
+  const { error: signInError } = await createSignInClient().auth
+    .signInWithPassword({ email: req.user.email, password: currentPassword });
+  if (signInError) return res.status(400).json({ message: 'Current password is incorrect' });
+  if (await getUserByEmail(email)) return res.status(409).json({ message: 'That email is already in use' });
+
+  const code = generateOtpCode();
+  const transactionId = await createVerification('email_change', { email, userId: req.user.id }, code);
+  if (!transactionId) return res.status(429).json({ message: TOO_MANY_CODES });
+  if (!(await emailCode(res, email, code))) return;
+  res.status(201).json({ transactionId, email, expiresInSeconds: OTP_EXPIRY_SECONDS, ...devCode(code) });
+}));
+
+// Finish an email change with the code
+router.post('/me/email/verify', authFloodLimit, auth(), asyncHandler(async (req, res) => {
+  const { transactionId, code } = req.body || {};
+  if (!transactionId || !code) return res.status(400).json({ message: 'Missing transaction or code' });
+  const { payload, error } = await checkCode(transactionId, 'email_change', code);
+  if (error) return res.status(400).json({ message: error });
+  if (payload.userId !== req.user.id) return res.status(403).json({ message: 'Forbidden' });
+  if (!(await consumeVerification(transactionId))) {
+    return res.status(409).json({ message: 'This code has already been used' });
+  }
+
+  const { email } = payload;
+  const { error: updateError } = await supabaseAdmin.auth.admin
+    .updateUserById(req.user.id, { email, email_confirm: true });
+  if (updateError) return res.status(400).json({ message: updateError.message });
+  const { error: profileError } = await supabaseAdmin.from('profiles').update({ email }).eq('id', req.user.id);
+  if (profileError) console.error('Could not update the profile email:', profileError.message);
+
+  await sendEmailChangedNotice(req.user.email);
+  await appendUserActivity(req.user.id, { type: 'email_update', message: 'Changed account email' });
+  res.json({ message: 'Email changed', profile: await loadUser(req.user.id) });
 }));
 
 // Change password

@@ -3,6 +3,7 @@ import express from 'express';
 import { supabaseAdmin } from '../config/database.js';
 import { razorpay } from '../config/razorpay.js';
 import { auth } from '../middleware/auth.js';
+import { bookingLimit } from '../middleware/rateLimits.js';
 import { mapBookingRowToApi } from '../mappers/bookingMapper.js';
 import { prepareBooking } from '../services/bookingService.js';
 import { sendBookingEmail } from '../services/emailService.js';
@@ -41,7 +42,7 @@ router.post('/webhook', requireRazorpay, async (req, res) => {
 });
 
 // Create a Razorpay order for a new booking. The booking is saved once it is paid.
-router.post('/create-booking-with-payment', requireRazorpay, auth(), async (req, res) => {
+router.post('/create-booking-with-payment', requireRazorpay, auth(), bookingLimit, async (req, res) => {
   try {
     const body = req.body || {};
     const { error, turf, total } = await prepareBooking(body);

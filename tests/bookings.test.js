@@ -5,9 +5,9 @@ import { bookingRequest, indiaDate, startTestApp } from './helpers/testApp.js';
 let api; let owner; let user; let turf;
 before(async () => {
   api = await startTestApp();
-  [owner, user] = [await api.createUser('admin'), await api.createUser()];
+  owner = await api.createUser('admin');
 });
-beforeEach(async () => { turf = await api.createTurf(owner.id); });
+beforeEach(async () => { [turf, user] = [await api.createTurf(owner.id), await api.createUser()]; });
 
 const book = (fields, token = user.token) => api.post('/api/bookings', token, bookingRequest(turf, fields));
 
@@ -61,12 +61,19 @@ describe('booking with cash', () => {
     assert.equal(await status({ startTime: '03:00', endTime: '04:00' }), 400);
     assert.equal(await status({ endTime: '09:00' }), 400);
     assert.equal(await status({ userEmail: 'nope' }), 400);
+    assert.equal(await status({ userEmail: 'a@b.com,c@d.com' }), 400);
     assert.equal(await status({ userName: undefined }), 400);
     assert.equal(await status({ paymentMethod: 'online' }), 400);
     assert.equal(await status({ paymentMethod: 'free' }), 400);
     assert.equal(await status({ turfId: 'not-an-id' }), 404);
     assert.equal((await api.post('/api/bookings', null, bookingRequest(turf))).status, 401);
   });
+});
+
+test('one user cannot flood bookings', async () => {
+  const flooder = await api.createUser();
+  const statuses = await Promise.all(Array.from({ length: 32 }, () => book({ startTime: '03:00', endTime: '04:00' }, flooder.token)));
+  assert.equal(statuses.filter((r) => r.status === 429).length, 2);
 });
 
 describe('owner bookings', () => {

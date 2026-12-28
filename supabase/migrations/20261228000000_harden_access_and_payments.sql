@@ -46,14 +46,17 @@ create unique index if not exists bookings_razorpay_payment_id_key
 --    servers, so these cannot live in one server's memory.
 create table if not exists public.pending_verifications (
   id uuid primary key,
-  kind text not null check (kind in ('registration', 'password_reset', 'reset_token')),
+  kind text not null check (kind in ('registration', 'password_reset', 'reset_token', 'email_change')),
+  subject_hash text not null,
   payload text not null,
   code_hash text,
   attempts integer not null default 0,
+  sends integer not null default 1,
   expires_at timestamptz not null,
   created_at timestamptz not null default now()
 );
 create index if not exists idx_pending_verifications_expires_at on public.pending_verifications (expires_at);
+create index if not exists idx_pending_verifications_subject on public.pending_verifications (subject_hash, kind);
 alter table public.pending_verifications enable row level security;
 revoke all on public.pending_verifications from anon, authenticated;
 grant all on public.pending_verifications to service_role;

@@ -1,6 +1,7 @@
 import express from 'express';
 import { supabaseAdmin } from '../config/database.js';
 import { auth } from '../middleware/auth.js';
+import { bookingLimit } from '../middleware/rateLimits.js';
 import { mapBookingRowToApi } from '../mappers/bookingMapper.js';
 import { insertBooking, prepareBooking } from '../services/bookingService.js';
 import { sendBookingEmail } from '../services/emailService.js';
@@ -46,7 +47,7 @@ router.get('/', auth('admin'), async (req, res) => {
 });
 
 // Create a booking paid in cash, or block a slot as the turf's owner
-router.post('/', auth(), async (req, res) => {
+router.post('/', auth(), bookingLimit, async (req, res) => {
   try {
     const body = req.body || {};
     const { paymentMethod = 'cash', bookingType = 'owner', notes } = body;
@@ -105,7 +106,7 @@ router.post('/', auth(), async (req, res) => {
 });
 
 // Cancel booking, refunding online payments made in time
-router.post('/:id/cancel', auth(), async (req, res) => {
+router.post('/:id/cancel', auth(), bookingLimit, async (req, res) => {
   try {
     const { data: booking } = await supabaseAdmin
       .from('bookings')

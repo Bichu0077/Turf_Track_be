@@ -85,12 +85,20 @@ describe('sign-up', () => {
 
   test('limits how many codes one address can be sent', async () => {
     const statuses = [];
-    for (let i = 0; i < 6; i += 1) statuses.push((await signUp('flood@example.com')).status);
+    for (let i = 0; i < 6; i += 1) statuses.push((await signUp('flood@example.com', { transactionId: `made-up-${i}` })).status);
     assert.deepEqual(statuses, [201, 201, 201, 201, 201, 429]);
+
+    const { body } = await signUp('flood2@example.com');
+    const before = api.mail.inbox.length;
+    const resends = await Promise.all(Array.from({ length: 12 }, () => api.post('/api/auth/register/resend', null, body)));
+    assert.ok(resends.some((r) => r.status === 429));
+    assert.ok(api.mail.inbox.length - before <= 4, 'at most 5 emails for one request');
   });
 
   test('checks the details', async () => {
-    assert.equal((await signUp('not-an-email')).status, 400);
+    for (const email of ['not-an-email', 'a@b.com,c@d.com', '<a@b.com>', 'a b@c.com']) {
+      assert.equal((await signUp(email)).status, 400, email);
+    }
     assert.equal((await signUp('short@example.com', { password: '123' })).status, 400);
     assert.equal((await signUp('noname@example.com', { name: ' ' })).status, 400);
   });
@@ -164,24 +172,37 @@ describe('forgotten password', () => {
 });
 
 describe('profile', () => {
-  test('saves changes, keeps the email in step and records activity', async () => {
+  test('saves changes and records activity', async () => {
     const user = await api.createUser();
-    const res = await api.put('/api/auth/me', user.token, { name: 'Renamed', email: 'Moved@Example.com', avatar: 'data:image/png;base64,AAAA' });
+    const res = await api.put('/api/auth/me', user.token, { name: 'Renamed', email: user.email, avatar: 'data:image/png;base64,AAAA' });
     assert.equal(res.status, 200);
-    assert.equal(res.body.profile.email, 'moved@example.com');
+    assert.equal(res.body.profile.name, 'Renamed');
+    assert.equal(res.body.profile.email, user.email);
     assert.equal(res.body.profile.avatar, 'data:image/png;base64,AAAA');
-    const { rows } = await api.db.query('select email from profiles where id = $1', [user.id]);
-    assert.equal(rows[0].email, 'moved@example.com');
     const activity = await api.get('/api/auth/activity', user.token);
-    assert.equal(activity.body.activities[0].type, 'email_update');
+    assert.equal(activity.body.activities[0].type, 'profile_update');
     assert.ok(!JSON.stringify(activity.body).includes('base64'));
   });
 
-  test('refuses an email that is invalid or taken, without saving anything', async () => {
+  test('changes the email only with the password and a code sent to the new address', async () => {
     const [user, other] = [await api.createUser(), await api.createUser()];
-    assert.equal((await api.put('/api/auth/me', user.token, { name: 'X', email: 'bad' })).status, 400);
-    assert.equal((await api.put('/api/auth/me', user.token, { name: 'X', email: other.email })).status, 400);
-    assert.notEqual((await api.get('/api/auth/me', user.token)).body.user.name, 'X');
+    const start = (email, currentPassword = user.password) => api.post('/api/auth/me/email', user.token, { email, currentPassword });
+    assert.equal((await api.put('/api/auth/me', user.token, { name: 'X', email: 'moved@example.com' })).status, 400);
+    assert.equal((await start('moved@example.com', 'wrong')).status, 400);
+    assert.equal((await start('bad')).status, 400);
+    assert.equal((await start(other.email)).status, 409);
+
+    const { body: { transactionId } } = await start('Moved@Example.com');
+    const code = lastCode('moved@example.com');
+    const finish = (token, c) => api.post('/api/auth/me/email/verify', token, { transactionId, code: c });
+    assert.equal((await finish(user.token, wrong(code))).status, 400);
+    assert.equal((await finish(other.token, code)).status, 403);
+    assert.equal((await api.get('/api/auth/me', user.token)).body.user.email, user.email);
+
+    assert.equal((await finish(user.token, code)).body.profile.email, 'moved@example.com');
+    const { rows } = await api.db.query('select email from profiles where id = $1', [user.id]);
+    assert.equal(rows[0].email, 'moved@example.com');
+    assert.match(api.mail.inbox.filter((m) => m.to === user.email).at(-1).text, /was just changed/);
   });
 
   test('cannot be used to change role', async () => {

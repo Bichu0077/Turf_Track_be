@@ -7,9 +7,9 @@ import { bookingRequest, indiaDate, startTestApp, WEBHOOK_SECRET } from './helpe
 let api; let owner; let user; let turf;
 before(async () => {
   api = await startTestApp();
-  [owner, user] = [await api.createUser('admin'), await api.createUser()];
+  owner = await api.createUser('admin');
 });
-beforeEach(async () => { turf = await api.createTurf(owner.id); });
+beforeEach(async () => { [turf, user] = [await api.createTurf(owner.id), await api.createUser()]; });
 
 const order = (fields, token = user.token) =>
   api.post('/api/payments/create-booking-with-payment', token, bookingRequest(turf, fields));

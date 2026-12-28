@@ -45,7 +45,7 @@ supabase/    database migrations
 
 **Time.** Bookings are in Indian time (`+05:30`), whatever timezone the server uses.
 
-**One-time codes.** Sent by email only; there is no SMS. Codes are hashed, pending details are encrypted, and each code allows 5 attempts.
+**One-time codes.** Sent by email only; there is no SMS. Codes are hashed and pending details are encrypted. Each code allows 5 attempts, and the database limits how many codes one address can be sent.
 
 ## Razorpay webhook
 
@@ -68,6 +68,7 @@ Send `Authorization: Bearer <token>` where a role is listed. Errors are `{ "mess
 | `POST /api/auth/forgot-password`, `/verify`, `/resend`, `POST /api/auth/reset-password` | Public |
 | `GET /api/auth/email-available` | Public |
 | `GET`, `PUT`, `DELETE /api/auth/me` | Signed in |
+| `POST /api/auth/me/email`, `/verify` (change email) | Signed in |
 | `POST /api/auth/change-password`, `GET /api/auth/activity` | Signed in |
 | `GET /api/turfs/public`, `/:id`, `/:id/availability` | Public |
 | `GET /api/turfs/mine`, `POST /api/turfs`, `PUT`, `DELETE /api/turfs/:id` | Turf owner |
@@ -80,6 +81,6 @@ Send `Authorization: Bearer <token>` where a role is listed. Errors are `{ "mess
 
 ## Known limits
 
-- Rate limits are counted in each server's memory. On a serverless host they are looser than the numbers suggest; a shared store such as Redis would fix that.
+- Request limits (sign-in, bookings) are counted in each server's memory. On a serverless host they are looser than the numbers suggest; a shared store such as Redis would fix that.
 - Turf images are stored in the database as base64. Supabase Storage would be faster.
 - Payouts to owners are recorded here, but the money is sent by hand.

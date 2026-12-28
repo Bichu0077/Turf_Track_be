@@ -24,7 +24,8 @@ export const loginLimit = limiter(10, 'Too many failed sign-ins. Please try agai
   keyGenerator: (req) => `${ip(req)}:${normalizeEmail(req.body?.email)}`,
 });
 
-// Emails sent to one address, or for one pending request
-export const otpEmailLimit = limiter(5, 'Too many codes requested. Please try again in 15 minutes.', {
-  keyGenerator: (req) => String(req.body?.transactionId || normalizeEmail(req.body?.email) || ip(req)),
+// Bookings and cancellations by one user, each of which sends an email.
+// Codes sent by email are limited in the database, in verificationStore.js.
+export const bookingLimit = limiter(30, 'Too many bookings. Please try again in 15 minutes.', {
+  keyGenerator: (req) => req.user.id,
 });

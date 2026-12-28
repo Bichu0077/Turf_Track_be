@@ -35,7 +35,9 @@ async function sendWithSmtp(message) {
   });
   try {
     // Gmail only sends as the signed-in account, so that address is always the sender
-    await transporter.sendMail({ from: process.env.SMTP_USER, ...message });
+    await transporter.sendMail({
+      from: process.env.SMTP_USER, ...message, to: { name: '', address: message.to },
+    });
   } catch (err) {
     if (err?.code === 'EAUTH') {
       throw new Error('SMTP sign-in failed. For Gmail, set SMTP_PASS to a valid App Password.', { cause: err });
@@ -77,6 +79,21 @@ export async function sendOtpEmail(toEmail, code) {
     text: `Your OTP code: ${code}\n\n${expires}`,
     html: `<p>Your OTP code: <strong>${code}</strong></p><p>${expires}</p>`,
   });
+}
+
+/**
+ * Tell a user, at their old address, that their account email was changed
+ */
+export async function sendEmailChangedNotice(oldEmail) {
+  try {
+    await sendEmail({
+      to: oldEmail,
+      subject: 'Your account email was changed',
+      text: 'The email address of your TurfTrack account was just changed. If this was not you, please contact support.',
+    });
+  } catch (err) {
+    console.error('Could not send the email change notice:', err.message);
+  }
 }
 
 /**

@@ -1,4 +1,5 @@
 import { supabaseAdmin } from '../config/database.js';
+import { isValidEmail } from './authService.js';
 import { calculateBookingTotal } from '../utils/paymentUtils.js';
 import { endTimeToMinutes, timeToMinutes, validateSlot } from '../utils/timeUtils.js';
 
@@ -20,7 +21,7 @@ export async function prepareBooking(body) {
     return { error: { status: 400, message: 'Missing required fields' } };
   }
   // Razorpay limits each order note to 256 characters
-  if (!isText(userName, 100) || !isText(userEmail, 200) || !/^\S+@\S+\.\S+$/.test(userEmail) ||
+  if (!isText(userName, 100) || !isValidEmail(userEmail) ||
       (userPhone && !isText(userPhone, 20))) {
     return { error: { status: 400, message: 'Invalid contact details' } };
   }

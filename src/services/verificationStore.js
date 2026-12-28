@@ -3,6 +3,9 @@ import { supabaseAdmin, supabaseServiceKey } from '../config/database.js';
 import { OTP_EXPIRY_SECONDS } from '../config/constants.js';
 
 export const MAX_ATTEMPTS = 5;
+// Unexpired requests for one email address, and emails sent for one request
+export const MAX_REQUESTS = 5;
+export const MAX_SENDS = 5;
 
 // Used only until the pending_verifications migration has been run
 const memory = new Map();
@@ -37,21 +40,32 @@ const expiry = () => new Date(Date.now() + OTP_EXPIRY_SECONDS * 1000).toISOStrin
 const isUuid = (id) => /^[0-9a-f-]{36}$/i.test(String(id));
 
 /**
- * Store a pending request and return its id
+ * Store a pending request and return its id, or null if the email address
+ * already has too many
  */
 export async function createVerification(kind, payload, code = null) {
   const id = crypto.randomUUID();
   const row = {
     id,
     kind,
+    subject_hash: crypto.createHmac('sha256', key).update(payload.email).digest('hex'),
     payload: encrypt(payload),
     code_hash: code === null ? null : hashCode(id, code),
     attempts: 0,
+    sends: 1,
     expires_at: expiry(),
   };
   await supabaseAdmin.from('pending_verifications').delete().lt('expires_at', new Date().toISOString());
+  const { data: open, error: countError } = await supabaseAdmin
+    .from('pending_verifications').select('id').eq('subject_hash', row.subject_hash).eq('kind', kind);
+  if (countError && !tableMissing(countError)) throw countError;
+  if (open?.length >= MAX_REQUESTS) return null;
+
   const { error } = await supabaseAdmin.from('pending_verifications').insert(row);
   if (tableMissing(error)) {
+    for (const [oldId, old] of memory) if (new Date(old.expires_at) <= new Date()) memory.delete(oldId);
+    const same = [...memory.values()].filter((m) => m.kind === kind && m.subject_hash === row.subject_hash);
+    if (same.length >= MAX_REQUESTS) return null;
     console.warn('pending_verifications is missing; run the migrations in supabase/migrations');
     memory.set(id, row);
   } else if (error) {
@@ -70,7 +84,7 @@ export async function getVerification(id, kind) {
   if (error && !tableMissing(error)) throw error;
   const row = tableMissing(error) ? memory.get(id) : data;
   if (!row || row.kind !== kind || new Date(row.expires_at) <= new Date()) return null;
-  return { id, payload: decrypt(row.payload) };
+  return { id, payload: decrypt(row.payload), sends: row.sends };
 }
 
 /**
@@ -95,13 +109,23 @@ export async function checkCode(id, kind, code) {
 }
 
 /**
- * Replace the code of a pending request and restart its expiry
+ * Replace the code of a pending request and restart its expiry.
+ * Returns false if too many codes have been sent for it.
  */
-export async function replaceCode(id, code) {
-  const changes = { code_hash: hashCode(id, code), attempts: 0, expires_at: expiry() };
-  const { error } = await supabaseAdmin.from('pending_verifications').update(changes).eq('id', id);
-  if (tableMissing(error)) Object.assign(memory.get(id) || {}, changes);
-  else if (error) throw error;
+export async function replaceCode({ id, sends }, code) {
+  if (sends >= MAX_SENDS) return false;
+  const changes = { code_hash: hashCode(id, code), attempts: 0, sends: sends + 1, expires_at: expiry() };
+  // Matching on the old count means simultaneous requests cannot each send one
+  const { data, error } = await supabaseAdmin
+    .from('pending_verifications').update(changes).eq('id', id).eq('sends', sends).select('id');
+  if (tableMissing(error)) {
+    const row = memory.get(id);
+    if (row?.sends !== sends) return false;
+    Object.assign(row, changes);
+    return true;
+  }
+  if (error) throw error;
+  return data.length > 0;
 }
 
 /**

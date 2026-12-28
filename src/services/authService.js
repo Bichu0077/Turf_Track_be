@@ -3,7 +3,10 @@ import { supabaseAdmin, supabaseAnon } from '../config/database.js';
 const USERS_PER_PAGE = 1000;
 
 export const normalizeEmail = (email) => String(email || '').trim().toLowerCase();
-export const isValidEmail = (email) => email.length <= 200 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+// Exactly one plain address: no spaces, commas, quotes or angle brackets
+export const isValidEmail = (email) =>
+  typeof email === 'string' && email.length <= 200 &&
+  /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/.test(email);
 
 /**
  * Get a user's role. Only the profiles table is trusted, because users can edit
