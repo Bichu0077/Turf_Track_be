@@ -1,6 +1,12 @@
 import { canCancelBooking } from '../utils/timeUtils.js';
 
 /**
+ * Whether a cancelled booking's money has still to be sent back
+ */
+export const isRefundPending = (row) =>
+  row.booking_status === 'cancelled' && row.payment_status === 'completed' && Number(row.refund_amount) > 0;
+
+/**
  * Map booking database row to API response
  */
 export function mapBookingRowToApi(row) {
@@ -23,6 +29,7 @@ export function mapBookingRowToApi(row) {
     cancelledAt: row.cancelled_at || null,
     cancellationReason: row.cancellation_reason || null,
     refundAmount: row.refund_amount === null || row.refund_amount === undefined ? undefined : Number(row.refund_amount),
+    refundPending: isRefundPending(row),
     bookingType: row.booking_type || 'customer',
     notes: row.notes || null,
     canCancel: row.booking_status === 'confirmed' ? canCancelBooking(row.booking_date, row.start_time) : false,

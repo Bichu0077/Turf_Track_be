@@ -52,6 +52,22 @@ export async function refundPayment(paymentId, reason) {
   }
 }
 
+/**
+ * Send back the money for a cancelled booking and mark it as refunded.
+ * Throws if Razorpay refuses, for example because the account balance is too
+ * low. The booking then stays a pending refund, which the super admin can retry.
+ */
+export async function refundBooking(booking) {
+  const refundId = booking.razorpay_payment_id
+    ? await refundPayment(booking.razorpay_payment_id, 'Booking cancelled by customer')
+    : null;
+  const changes = { payment_status: 'refunded', ...(refundId ? { razorpay_refund_id: refundId } : {}) };
+  const { error } = await supabaseAdmin.from('bookings').update(changes).eq('id', booking.id);
+  // The money is already on its way back, so this must not be reported as a failure
+  if (error) console.error(`Booking ${booking.id} was refunded (${refundId}) but not marked as refunded:`, error);
+  return { ...booking, ...changes };
+}
+
 // A payment can be authorised but not collected; Razorpay returns that money after a few days
 async function ensureCaptured(paymentId, order) {
   let payment;

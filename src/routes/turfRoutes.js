@@ -181,16 +181,23 @@ router.delete('/:id', auth('admin'), asyncHandler(async (req, res) => {
 
   const confirmed = () => supabaseAdmin
     .from('bookings').select('id').eq('turf_id', turf.id).eq('booking_status', 'confirmed').limit(1);
-  const [upcoming, unsettled] = await Promise.all([
+  const [upcoming, unsettled, refunds] = await Promise.all([
     confirmed().gte('booking_date', todayAtTurf()),
     confirmed().eq('payment_method', 'online').eq('owner_settlement_status', 'pending'),
+    supabaseAdmin.from('bookings').select('id').eq('turf_id', turf.id).eq('booking_status', 'cancelled')
+      .eq('payment_status', 'completed').gt('refund_amount', 0).limit(1),
   ]);
-  if (upcoming.error || unsettled.error) throw upcoming.error || unsettled.error;
+  const failed = upcoming.error || unsettled.error || refunds.error;
+  if (failed) throw failed;
   if (upcoming.data.length) {
     return res.status(409).json({ message: 'This turf has upcoming bookings, so it cannot be deleted yet' });
   }
   if (unsettled.data.length) {
     return res.status(409).json({ message: 'This turf has payments that have not been paid out to you yet' });
+  }
+
+  if (refunds.data.length) {
+    return res.status(409).json({ message: 'This turf has cancelled bookings that are still waiting for a refund' });
   }
 
   const { error } = await supabaseAdmin.from('turfs').delete().eq('id', turf.id);

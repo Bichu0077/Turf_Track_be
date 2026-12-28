@@ -1,7 +1,13 @@
 import nodemailer from 'nodemailer';
 import { OTP_EXPIRY_SECONDS } from '../config/constants.js';
+import { isRefundPending } from '../mappers/bookingMapper.js';
 
 const SEND_TIMEOUT_MS = 10000;
+const SUBJECTS = {
+  confirmed: 'Your booking is confirmed',
+  cancelled: 'Your booking is cancelled',
+  refunded: 'Your refund has been sent',
+};
 
 function getMailFrom() {
   return process.env.MAIL_FROM || process.env.SMTP_USER || 'Turf Track <onboarding@resend.dev>';
@@ -109,16 +115,18 @@ export async function sendBookingEmail(booking, event) {
     `Amount: Rs. ${Number(booking.total_amount)}`,
     `Booking ID: ${booking.id}`,
   ];
-  if (event === 'cancelled') {
+  if (event === 'cancelled' || event === 'refunded') {
     const refund = Number(booking.refund_amount || 0);
-    lines.push(refund > 0 ? `Refund: Rs. ${refund}` : 'No refund is due for this booking.');
+    if (!refund) lines.push('No refund is due for this booking.');
+    else if (isRefundPending(booking)) lines.push(`Refund pending: Rs. ${refund}. We will email you when it has been sent.`);
+    else lines.push(`Refund: Rs. ${refund}. It goes back to the way you paid, usually within 5 to 7 working days.`);
   } else {
     lines.push(booking.payment_status === 'completed' ? 'Payment received.' : 'Please pay at the turf.');
   }
   try {
     await sendEmail({
       to: booking.user_email,
-      subject: event === 'cancelled' ? 'Your booking is cancelled' : 'Your booking is confirmed',
+      subject: SUBJECTS[event],
       text: lines.join('\n'),
     });
   } catch (err) {

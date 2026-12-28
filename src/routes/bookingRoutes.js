@@ -5,7 +5,7 @@ import { bookingLimit } from '../middleware/rateLimits.js';
 import { mapBookingRowToApi } from '../mappers/bookingMapper.js';
 import { insertBooking, prepareBooking } from '../services/bookingService.js';
 import { sendBookingEmail } from '../services/emailService.js';
-import { refundPayment } from '../services/paymentService.js';
+import { refundBooking } from '../services/paymentService.js';
 import { bookingStart, canCancelBooking } from '../utils/timeUtils.js';
 
 const router = express.Router();
@@ -147,29 +147,12 @@ router.post('/:id/cancel', auth(), bookingLimit, async (req, res) => {
 
     let result = cancelled;
     if (refundDue > 0) {
-      let refundId = null;
-      if (booking.razorpay_payment_id) {
-        try {
-          refundId = await refundPayment(booking.razorpay_payment_id, 'Booking cancelled by customer');
-        } catch (refundError) {
-          console.error(`Refund failed for booking ${booking.id}:`, refundError);
-          const { error: undoError } = await supabaseAdmin
-            .from('bookings')
-            .update({ booking_status: booking.booking_status, cancelled_at: null, cancellation_reason: null, refund_amount: null })
-            .eq('id', booking.id);
-          if (undoError) console.error(`Booking ${booking.id} is cancelled but still needs a manual refund:`, undoError);
-          return res.status(502).json({ message: 'The refund could not be started, so your booking was not cancelled. Please try again.' });
-        }
+      try {
+        result = await refundBooking(cancelled);
+      } catch (refundError) {
+        // The customer still gets their cancellation. The refund is now pending (see settlementRoutes.js).
+        console.error(`Refund pending for booking ${booking.id}:`, refundError);
       }
-      const { data: refunded, error: statusError } = await supabaseAdmin
-        .from('bookings')
-        .update({ payment_status: 'refunded', ...(refundId ? { razorpay_refund_id: refundId } : {}) })
-        .eq('id', booking.id)
-        .select('*')
-        .single();
-      // The money is already on its way back, so this must not be reported as a failure
-      if (statusError) console.error(`Booking ${booking.id} was refunded (${refundId}) but not marked as refunded:`, statusError);
-      else result = refunded;
     }
 
     await sendBookingEmail(result, 'cancelled');
