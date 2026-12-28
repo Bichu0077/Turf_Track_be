@@ -3,6 +3,7 @@ import { supabaseAdmin } from '../config/database.js';
 import { auth } from '../middleware/auth.js';
 import { mapBookingRowToApi } from '../mappers/bookingMapper.js';
 import { timeToMinutes } from '../utils/timeUtils.js';
+import { calculateBookingTotal } from '../utils/paymentUtils.js';
 
 const router = express.Router();
 
@@ -68,7 +69,6 @@ router.post('/', auth(), async (req, res) => {
       date,
       startTime,
       endTime,
-      totalAmount,
       userName,
       userEmail,
       userPhone,
@@ -125,8 +125,11 @@ router.post('/', auth(), async (req, res) => {
     
     if (conflict) return res.status(409).json({ message: 'Selected time overlaps an existing booking' });
 
-    const durationHours = (eMin - sMin) / 60;
-    const computedTotal = Number(totalAmount ?? (Number(turfRow.price_per_hour) * durationHours));
+    // The price always comes from the turf's rate, never from the client
+    const computedTotal = calculateBookingTotal(turfRow.price_per_hour, sMin, eMin);
+    if (computedTotal === null) {
+      return res.status(400).json({ message: 'This turf does not have a valid price' });
+    }
 
     let paymentStatus, bookingStatus;
     
