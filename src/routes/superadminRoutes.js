@@ -1,372 +1,168 @@
 import express from 'express';
-import { supabaseAdmin } from '../config/database.js';
+import { fetchAll, supabaseAdmin } from '../config/database.js';
+import { asyncHandler } from '../middleware/asyncHandler.js';
 import { auth } from '../middleware/auth.js';
 import { mapBookingRowToApi } from '../mappers/bookingMapper.js';
 import { mapTurfRowToApi } from '../mappers/turfMapper.js';
+import { getUserActivities } from '../utils/activityLogger.js';
 import { formatDate } from '../utils/dateFormatter.js';
-import { appendUserActivity } from '../utils/activityLogger.js';
-import { userActivities } from '../config/constants.js';
+import { buildSearchFilter, getPagination } from '../utils/searchUtils.js';
+import { dateAtTurf, todayAtTurf } from '../utils/timeUtils.js';
 
 const router = express.Router();
+router.use(auth('superadmin'));
+
+const BOOKING_SEARCH_COLUMNS = ['user_name', 'user_email', 'turf_name'];
+
+/**
+ * Run a list query for the requested page, with an optional text search
+ */
+async function getPage(req, query, searchColumns) {
+  const { page, limit, from, to } = getPagination(req.query);
+  const search = buildSearchFilter(req.query.search, searchColumns);
+  if (search) query = query.or(search);
+
+  const { data, error, count } = await query.order('created_at', { ascending: false }).order('id').range(from, to);
+  // PGRST103: the page is past the end of the list
+  if (error && error.code !== 'PGRST103') throw error;
+  const total = count || 0;
+  return { rows: data || [], pagination: { page, limit, total, totalPages: Math.ceil(total / limit) } };
+}
 
 // Dashboard Overview
-router.get('/overview', auth('superadmin'), async (req, res) => {
-  try {
-    console.log('[SuperAdmin] Overview requested by user:', req.user.id);
-    
-    appendUserActivity(req.user.id, {
-      type: 'superadmin_dashboard_access',
-      message: 'Accessed Super Admin dashboard overview',
-      details: { timestamp: new Date().toISOString() }
-    });
+router.get('/overview', asyncHandler(async (req, res) => {
+  const countRows = async (query) => {
+    const { count, error } = await query;
+    if (error) throw error;
+    return count;
+  };
+  const profiles = () => supabaseAdmin.from('profiles').select('id', { count: 'exact', head: true });
 
-    const [bookingsResult, paymentsResult, turfsResult, usersResult] = await Promise.all([
-      supabaseAdmin.from('bookings').select('id, total_amount, booking_status, created_at'),
-      supabaseAdmin.from('bookings').select('id, total_amount, payment_status, payment_method, created_at').eq('payment_status', 'completed'),
-      supabaseAdmin.from('turfs').select('id, name, created_at'),
-      supabaseAdmin.from('profiles').select('id, role, created_at')
-    ]);
+  const [bookings, activeTurfs, turfOwners, regularUsers] = await Promise.all([
+    fetchAll(() => supabaseAdmin
+      .from('bookings').select('id, total_amount, payment_status, created_at').order('created_at').order('id')),
+    countRows(supabaseAdmin.from('turfs').select('id', { count: 'exact', head: true })),
+    countRows(profiles().eq('role', 'admin')),
+    countRows(profiles().eq('role', 'user')),
+  ]);
 
-    if (bookingsResult.error || paymentsResult.error || turfsResult.error || usersResult.error) {
-      console.error('SuperAdmin overview query errors:', {
-        bookings: bookingsResult.error,
-        payments: paymentsResult.error,
-        turfs: turfsResult.error,
-        users: usersResult.error
-      });
-      return res.status(500).json({ message: 'Error fetching dashboard data' });
-    }
+  const today = todayAtTurf();
+  const isToday = (b) => dateAtTurf(b.created_at) === today;
+  const revenue = (list) => list
+    .filter((b) => b.payment_status === 'completed')
+    .reduce((sum, b) => sum + Number(b.total_amount), 0)
+    .toFixed(2);
 
-    const bookings = bookingsResult.data || [];
-    const payments = paymentsResult.data || [];
-    const turfs = turfsResult.data || [];
-    const users = usersResult.data || [];
-
-    const today = new Date().toISOString().split('T')[0];
-    const totalBookings = bookings.length;
-    const todayBookings = bookings.filter(b => b.created_at?.startsWith(today)).length;
-    const totalRevenue = payments.reduce((sum, p) => sum + (Number(p.total_amount) || 0), 0);
-    const todayRevenue = payments.filter(p => p.created_at?.startsWith(today)).reduce((sum, p) => sum + (Number(p.total_amount) || 0), 0);
-    const activeTurfs = turfs.length;
-    const totalUsers = users.filter(u => u.role !== 'superadmin').length;
-    const turfOwners = users.filter(u => u.role === 'admin').length;
-    const regularUsers = users.filter(u => u.role === 'user').length;
-
-    const overview = {
-      stats: {
-        totalBookings,
-        todayBookings,
-        totalRevenue: totalRevenue.toFixed(2),
-        todayRevenue: todayRevenue.toFixed(2),
-        activeTurfs,
-        totalUsers,
-        turfOwners,
-        regularUsers
-      },
-      recentActivity: [
-        `${todayBookings} bookings created today`,
-        `₹${todayRevenue.toFixed(2)} revenue generated today`,
-        `${activeTurfs} active turfs on platform`,
-        `${totalUsers} total users registered`
-      ]
-    };
-
-    res.json(overview);
-  } catch (e) {
-    console.error('SuperAdmin overview error:', e);
-    res.status(500).json({ message: 'Server error' });
-  }
-});
+  const createdToday = bookings.filter(isToday);
+  const totalUsers = turfOwners + regularUsers;
+  const todayRevenue = revenue(createdToday);
+  res.json({
+    stats: {
+      totalBookings: bookings.length,
+      todayBookings: createdToday.length,
+      totalRevenue: revenue(bookings),
+      todayRevenue,
+      activeTurfs,
+      totalUsers,
+      turfOwners,
+      regularUsers,
+    },
+    recentActivity: [
+      `${createdToday.length} bookings created today`,
+      `₹${todayRevenue} revenue generated today`,
+      `${activeTurfs} active turfs on platform`,
+      `${totalUsers} total users registered`,
+    ],
+  });
+}));
 
 // Get All Bookings
-router.get('/bookings', auth('superadmin'), async (req, res) => {
-  try {
-    console.log('[SuperAdmin] All bookings requested by user:', req.user.id);
-    
-    appendUserActivity(req.user.id, {
-      type: 'superadmin_view_bookings',
-      message: 'Viewed all platform bookings',
-      details: { timestamp: new Date().toISOString() }
-    });
+router.get('/bookings', asyncHandler(async (req, res) => {
+  const { status, date } = req.query;
+  let query = supabaseAdmin.from('bookings').select('*', { count: 'exact' });
+  if (status) query = query.eq('booking_status', status);
+  if (date) query = query.eq('booking_date', date);
 
-    const { page = 1, limit = 50, search = '', status = '', date = '' } = req.query;
-    
-    let query = supabaseAdmin
-      .from('bookings')
-      .select('*')
-      .order('created_at', { ascending: false });
-
-    if (search) {
-      query = query.or(`user_name.ilike.%${search}%,user_email.ilike.%${search}%,turf_name.ilike.%${search}%`);
-    }
-    
-    if (status) {
-      query = query.eq('booking_status', status);
-    }
-    
-    if (date) {
-      query = query.eq('booking_date', date);
-    }
-
-    const offset = (Number(page) - 1) * Number(limit);
-    query = query.range(offset, offset + Number(limit) - 1);
-
-    const { data, error, count } = await query;
-    if (error) return res.status(400).json({ message: error.message });
-
-    const turfIds = Array.from(new Set((data || []).map(b => b.turf_id)));
-    let turfNameMap = {};
-    if (turfIds.length) {
-      const { data: turfs } = await supabaseAdmin
-        .from('turfs')
-        .select('id, name')
-        .in('id', turfIds);
-      if (turfs) turfNameMap = Object.fromEntries(turfs.map(t => [t.id, t.name]));
-    }
-
-    res.json({ 
-      bookings: (data || []).map(r => mapBookingRowToApi(r, turfNameMap)),
-      pagination: {
-        page: Number(page),
-        limit: Number(limit),
-        total: count || 0,
-        totalPages: Math.ceil((count || 0) / Number(limit))
-      }
-    });
-  } catch (e) {
-    console.error('SuperAdmin bookings error:', e);
-    res.status(500).json({ message: 'Server error' });
-  }
-});
+  const { rows, pagination } = await getPage(req, query, BOOKING_SEARCH_COLUMNS);
+  res.json({ bookings: rows.map(mapBookingRowToApi), pagination });
+}));
 
 // Get All Payments
-router.get('/payments', auth('superadmin'), async (req, res) => {
-  try {
-    console.log('[SuperAdmin] All payments requested by user:', req.user.id);
-    
-    appendUserActivity(req.user.id, {
-      type: 'superadmin_view_payments',
-      message: 'Viewed all platform payments',
-      details: { timestamp: new Date().toISOString() }
-    });
+router.get('/payments', asyncHandler(async (req, res) => {
+  const { method, status } = req.query;
+  let query = supabaseAdmin
+    .from('bookings').select('*', { count: 'exact' }).neq('payment_status', 'pending').gt('total_amount', 0);
+  if (method) query = query.eq('payment_method', method);
+  if (status) query = query.eq('payment_status', status);
 
-    const { page = 1, limit = 50, search = '', method = '', status = '' } = req.query;
-    
-    let query = supabaseAdmin
-      .from('bookings')
-      .select('*')
-      .not('payment_status', 'eq', 'pending')
-      .order('created_at', { ascending: false });
-
-    if (search) {
-      query = query.or(`user_name.ilike.%${search}%,user_email.ilike.%${search}%,turf_name.ilike.%${search}%`);
-    }
-    
-    if (method) {
-      query = query.eq('payment_method', method);
-    }
-    
-    if (status) {
-      query = query.eq('payment_status', status);
-    }
-
-    const offset = (Number(page) - 1) * Number(limit);
-    query = query.range(offset, offset + Number(limit) - 1);
-
-    const { data, error, count } = await query;
-    if (error) return res.status(400).json({ message: error.message });
-
-    const payments = (data || []).map(booking => ({
-      id: booking.id,
-      bookingId: booking.id,
-      userId: booking.user_id,
-      userName: booking.user_name,
-      userEmail: booking.user_email,
-      turfName: booking.turf_name,
-      amount: Number(booking.total_amount || 0),
-      paymentMethod: booking.payment_method,
-      paymentStatus: booking.payment_status,
-      razorpayOrderId: booking.razorpay_order_id,
-      razorpayPaymentId: booking.razorpay_payment_id,
-      bookingDate: booking.booking_date,
-      createdAt: booking.created_at,
-    }));
-
-    res.json({ 
-      payments,
-      pagination: {
-        page: Number(page),
-        limit: Number(limit),
-        total: count || 0,
-        totalPages: Math.ceil((count || 0) / Number(limit))
-      }
-    });
-  } catch (e) {
-    console.error('SuperAdmin payments error:', e);
-    res.status(500).json({ message: 'Server error' });
-  }
-});
+  const { rows, pagination } = await getPage(req, query, BOOKING_SEARCH_COLUMNS);
+  const payments = rows.map((b) => ({
+    id: b.id,
+    bookingId: b.id,
+    userId: b.user_id,
+    userName: b.user_name,
+    userEmail: b.user_email,
+    turfName: b.turf_name,
+    amount: Number(b.total_amount),
+    paymentMethod: b.payment_method,
+    paymentStatus: b.payment_status,
+    razorpayOrderId: b.razorpay_order_id,
+    razorpayPaymentId: b.razorpay_payment_id,
+    bookingDate: b.booking_date,
+    createdAt: b.created_at,
+  }));
+  res.json({ payments, pagination });
+}));
 
 // Get All Turfs
-router.get('/turfs', auth('superadmin'), async (req, res) => {
-  try {
-    console.log('[SuperAdmin] All turfs requested by user:', req.user.id);
+router.get('/turfs', asyncHandler(async (req, res) => {
+  const query = supabaseAdmin.from('turfs').select('*', { count: 'exact' });
+  const { rows, pagination } = await getPage(req, query, ['name', 'location']);
 
-    const { page = 1, limit = 50, search = '' } = req.query;
-    
-    let query = supabaseAdmin
-      .from('turfs')
-      .select('*')
-      .order('created_at', { ascending: false });
+  const { data: owners, error } = await supabaseAdmin
+    .from('profiles').select('id, name, email').in('id', [...new Set(rows.map((t) => t.owner))]);
+  if (error) throw error;
 
-    if (search) {
-      query = query.or(`name.ilike.%${search}%,location.ilike.%${search}%`);
-    }
-
-    const offset = (Number(page) - 1) * Number(limit);
-    query = query.range(offset, offset + Number(limit) - 1);
-
-    const { data, error } = await query;
-    if (error) {
-      console.error('SuperAdmin turfs query error:', error);
-      return res.status(400).json({ message: error.message });
-    }
-
-    const ownerIds = Array.from(new Set((data || []).map(t => t.owner).filter(Boolean)));
-    let ownerMap = {};
-    
-    if (ownerIds.length > 0) {
-      const { data: owners } = await supabaseAdmin
-        .from('profiles')
-        .select('id, name, email')
-        .in('id', ownerIds);
-      
-      if (owners) {
-        ownerMap = Object.fromEntries(owners.map(o => [o.id, { name: o.name, email: o.email }]));
-      }
-    }
-
-    const turfs = (data || []).map(turf => {
-      const ownerInfo = ownerMap[turf.owner] || { name: 'Unknown Owner', email: 'unknown@example.com' };
-      return {
-        ...mapTurfRowToApi(turf),
-        ownerName: ownerInfo.name,
-        ownerEmail: ownerInfo.email,
-        ownerId: turf.owner || 'unknown',
-      };
-    });
-
-    res.json({ 
-      turfs,
-      pagination: {
-        page: Number(page),
-        limit: Number(limit),
-        total: data?.length || 0,
-        totalPages: Math.ceil((data?.length || 0) / Number(limit))
-      }
-    });
-  } catch (e) {
-    console.error('SuperAdmin turfs error:', e);
-    res.status(500).json({ message: 'Server error' });
-  }
-});
+  const turfs = rows.map((turf) => {
+    const owner = owners.find((o) => o.id === turf.owner);
+    return {
+      ...mapTurfRowToApi(turf),
+      ownerId: turf.owner,
+      ownerName: owner?.name || 'Unknown Owner',
+      ownerEmail: owner?.email || '',
+    };
+  });
+  res.json({ turfs, pagination });
+}));
 
 // Get All Users
-router.get('/users', auth('superadmin'), async (req, res) => {
-  try {
-    console.log('[SuperAdmin] All users requested by user:', req.user.id);
-    
-    appendUserActivity(req.user.id, {
-      type: 'superadmin_view_users',
-      message: 'Viewed all platform users',
-      details: { timestamp: new Date().toISOString() }
-    });
+router.get('/users', asyncHandler(async (req, res) => {
+  const { role } = req.query;
+  let query = supabaseAdmin.from('profiles').select('*', { count: 'exact' }).neq('role', 'superadmin');
+  if (role && role !== 'all') query = query.eq('role', role);
 
-    const { page = 1, limit = 50, search = '', role = '' } = req.query;
-    
-    let query = supabaseAdmin
-      .from('profiles')
-      .select('*')
-      .neq('role', 'superadmin')
-      .order('created_at', { ascending: false });
-
-    if (search) {
-      query = query.or(`name.ilike.%${search}%,phone.ilike.%${search}%`);
-    }
-    
-    if (role && role !== 'all') {
-      query = query.eq('role', role);
-    }
-
-    const offset = (Number(page) - 1) * Number(limit);
-    query = query.range(offset, offset + Number(limit) - 1);
-
-    const { data: profiles, error: profileError, count } = await query;
-    if (profileError) return res.status(400).json({ message: profileError.message });
-
-    const users = [];
-    
-    for (const profile of profiles || []) {
-      try {
-        const { data: authUser } = await supabaseAdmin.auth.admin.getUserById(profile.id);
-        users.push({
-          id: profile.id,
-          name: profile.name || '',
-          email: authUser?.user?.email || '',
-          phone: profile.phone || '',
-          role: profile.role,
-          location: profile.location || '',
-          company: profile.company || '',
-          createdAt: formatDate(authUser?.user?.created_at),
-          lastSignIn: formatDate(authUser?.user?.last_sign_in_at),
-          avatar: profile.profile_pic,
-        });
-      } catch (e) {
-        console.error('Error fetching auth data for user:', profile.id, e);
-        users.push({
-          id: profile.id,
-          name: profile.name || '',
-          email: 'N/A',
-          phone: profile.phone || '',
-          role: profile.role,
-          location: profile.location || '',
-          company: profile.company || '',
-          createdAt: formatDate(profile.created_at),
-          lastSignIn: 'N/A',
-          avatar: profile.profile_pic,
-        });
-      }
-    }
-
-    res.json({ 
-      users,
-      pagination: {
-        page: Number(page),
-        limit: Number(limit),
-        total: count || 0,
-        totalPages: Math.ceil((count || 0) / Number(limit))
-      }
-    });
-  } catch (e) {
-    console.error('SuperAdmin users error:', e);
-    res.status(500).json({ message: 'Server error' });
-  }
-});
+  const { rows, pagination } = await getPage(req, query, ['name', 'phone', 'email']);
+  const users = await Promise.all(rows.map(async (profile) => {
+    const { data } = await supabaseAdmin.auth.admin.getUserById(profile.id);
+    return {
+      id: profile.id,
+      name: profile.name || '',
+      email: data?.user?.email || profile.email || '',
+      phone: profile.phone || '',
+      role: profile.role,
+      location: profile.location || '',
+      company: profile.company || '',
+      createdAt: formatDate(data?.user?.created_at || profile.created_at),
+      lastSignIn: formatDate(data?.user?.last_sign_in_at) || 'N/A',
+      avatar: profile.profile_pic,
+    };
+  }));
+  res.json({ users, pagination });
+}));
 
 // Activity Logs
-router.get('/activity-logs', auth('superadmin'), async (req, res) => {
-  try {
-    console.log('[SuperAdmin] Activity logs requested by user:', req.user.id);
-    
-    const userId = req.user.id;
-    const { limit = 100 } = req.query;
-    const activities = (userActivities.get(userId) || []).slice(0, Number(limit));
-    
-    res.json({ activities });
-  } catch (e) {
-    console.error('SuperAdmin activity logs error:', e);
-    res.status(500).json({ message: 'Server error' });
-  }
-});
+router.get('/activity-logs', asyncHandler(async (req, res) => {
+  res.json({ activities: await getUserActivities(req.user.id, req.query.limit || 100) });
+}));
 
 export default router;

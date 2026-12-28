@@ -16,12 +16,7 @@ export function calculateBookingTotal(pricePerHour, startMinutes, endMinutes) {
  */
 export function verifyRazorpaySignature(orderId, paymentId, signature) {
   if (!razorpayKeySecret) return false;
-  
-  const body = orderId + "|" + paymentId;
-  const expectedSignature = crypto
-    .createHmac("sha256", razorpayKeySecret)
-    .update(body.toString())
-    .digest("hex");
-  
-  return expectedSignature === signature;
+  const expected = crypto.createHmac('sha256', razorpayKeySecret).update(`${orderId}|${paymentId}`).digest();
+  const received = Buffer.from(String(signature), 'hex');
+  return received.length === expected.length && crypto.timingSafeEqual(received, expected);
 }

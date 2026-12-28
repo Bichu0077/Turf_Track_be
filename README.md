@@ -1,132 +1,85 @@
-# TurfTrack Backend (Node.js + Supabase)
+# TurfTrack API
 
-A production-style backend for a turf booking platform, built with **Express**, **Supabase**, and **Razorpay**.  
-This service handles authentication, turf management, booking workflows, online payments, and superadmin reporting/settlement APIs.
+Express API for booking sports turfs: accounts, slot booking, online payments with refunds, and payouts to turf owners. Data and sign-in are in Supabase, payments go through Razorpay. The web app is in a separate repository.
 
-## Why this project is recruiter-friendly
+## Run it
 
-This repository demonstrates:
-- Real-world backend architecture with modular routes/services/middleware
-- Role-based access control (`user`, `admin`, `superadmin`)
-- OTP-based onboarding and password recovery
-- Online payment integration (Razorpay) with signature verification
-- Booking conflict checks, status transitions, and cancellation/refund flows
-- Admin and superadmin reporting/export endpoints
-
-## Tech Stack
-
-- **Runtime:** Node.js (ES Modules)
-- **Framework:** Express.js
-- **Database/Auth:** Supabase (`@supabase/supabase-js`)
-- **Payments:** Razorpay
-- **Email:** Nodemailer (SMTP) and optional Resend provider
-- **Observability & Middleware:** Morgan, CORS, dotenv
-- **Utilities:** uuid, crypto
-
-## Core API Modules
-
-- **Auth** (`/api/auth`)  
-  Email availability check, register with OTP, login, forgot/reset password, profile management, activity logs
-
-- **Turfs** (`/api/turfs`)  
-  Public turf discovery, owner turf management (CRUD), availability lookup
-
-- **Bookings** (`/api/bookings`)  
-  User/admin booking views, booking creation with overlap checks, cancellation with refund-window logic
-
-- **Payments** (`/api/payments`)  
-  Razorpay order creation, payment verification, online booking confirmation, pay-later flow
-
-- **Superadmin** (`/api/superadmin`)  
-  Platform overview, bookings/payments/turfs/users analytics, activity logs, settlement and export endpoints
-
-## Quick Start
-
-### 1) Install dependencies
+Needs Node 20 or later.
 
 ```bash
-npm install
+npm ci
+cp .env.example .env   # then fill it in
+npm run dev            # http://localhost:3000
 ```
 
-### 2) Create `.env`
+Run the files in `supabase/migrations` in order, in the Supabase SQL editor. On a project that already has the tables, only the newest file is needed. They are safe to run again.
 
-Create a `.env` file in the project root with:
-
-```env
-# App
-NODE_ENV=development
-PORT=3000
-OTP_EXPIRY_SECONDS=600
-EXPOSE_DEV_OTP=true
-
-# Supabase
-SUPABASE_URL=your_supabase_project_url
-SUPABASE_ANON_KEY=your_supabase_anon_key
-SUPABASE_SERVICE_ROLE_KEY=your_supabase_service_role_key
-
-# Razorpay (optional but required for payment features)
-RAZORPAY_KEY_ID=your_razorpay_key_id
-RAZORPAY_KEY_SECRET=your_razorpay_key_secret
-
-# Email (pick one approach)
-# Option A: SMTP
-SMTP_HOST=smtp.example.com
-SMTP_PORT=587
-SMTP_SECURE=false
-SMTP_USER=your_smtp_user
-SMTP_PASS=your_smtp_password
-MAIL_FROM="Turf Track <no-reply@example.com>"
-
-# Option B: Resend
-RESEND_API_KEY=your_resend_api_key
-RESEND_FROM="Turf Track <no-reply@example.com>"
-EMAIL_PROVIDER=resend
-```
-
-### 3) Run locally
+## Test it
 
 ```bash
-npm run dev
+npm test
+npm run lint
+node --test --test-name-pattern="refunds" tests/payments.test.js   # one group
 ```
 
-Server starts on:
+The tests call the real API. Behind it is an in-process Postgres with the real migrations applied, a local mail server, and a stand-in for Razorpay that enforces its rules. They never read `.env`, so they cannot reach live services.
 
-`http://localhost:3000` (or `PORT` from `.env`)
+## How it works
 
-## Available Scripts
-
-- `npm run dev` – start the API server
-- `npm run start` – start the API server
-
-## Health Check
-
-```http
-GET /
+```
+routes/      HTTP: check the request, call a service, map the response
+services/    booking, payment, email, sign-in and one-time code logic
+middleware/  authentication, rate limits, error forwarding
+mappers/     database rows (snake_case) to API responses (camelCase)
+utils/       time rules, CSV, search, validation helpers
+supabase/    database migrations
 ```
 
-Response:
+**Access.** The API uses Supabase's service role, which skips row-level security, so every ownership check is in the route. The migrations block the public keys from reading the tables directly.
 
-```json
-{
-  "ok": true,
-  "message": "TurfTrack API Server"
-}
-```
+**No double bookings.** The API checks for overlaps to give a clear message, but the guarantee is a Postgres exclusion constraint on confirmed bookings.
 
-## Project Structure
+**Payments.** An online booking is saved only after payment. The browser (`/verify`) and Razorpay (`/webhook`) both report a payment, and `fulfilOrder` handles either in any order, giving one booking per payment. If the slot was taken meanwhile, the customer is refunded automatically.
 
-```text
-server.js
-src/
-  config/       # constants, database, payment config
-  middleware/   # auth middleware and role checks
-  routes/       # feature routes (auth, turf, booking, payment, admin)
-  services/     # auth/email services
-  mappers/      # DB row to API response mapping
-  utils/        # helpers (time, location, OTP, payment utils)
-```
+**Refunds.** Cancelling at least 2 hours before the start refunds in full. If Razorpay refuses, the booking stays confirmed so the customer can try again.
 
-## Notes
+**Time.** Bookings are in Indian time (`+05:30`), whatever timezone the server uses.
 
-- No dedicated lint/test/build scripts are currently defined in `package.json`.
-- Some transient auth/reset state is in-memory (suitable for single-instance development; for scale, move to Redis or persistent storage).
+**One-time codes.** Sent by email only; there is no SMS. Codes are hashed and pending details are encrypted. Each code allows 5 attempts, and the database limits how many codes one address can be sent.
+
+## Razorpay webhook
+
+In Razorpay, open Account & Settings > Webhooks and add:
+
+- URL: `https://<your-api>/api/payments/webhook`
+- Event: `payment.captured`
+- Secret: the same value as `RAZORPAY_WEBHOOK_SECRET`
+
+Without it, a customer who closes the page straight after paying gets no booking.
+
+## Endpoints
+
+Send `Authorization: Bearer <token>` where a role is listed. Errors are `{ "message": "..." }`.
+
+| Endpoint | Access |
+|---|---|
+| `POST /api/auth/register/start`, `/verify`, `/resend` | Public |
+| `POST /api/auth/login` | Public |
+| `POST /api/auth/forgot-password`, `/verify`, `/resend`, `POST /api/auth/reset-password` | Public |
+| `GET /api/auth/email-available` | Public |
+| `GET`, `PUT`, `DELETE /api/auth/me` | Signed in |
+| `POST /api/auth/me/email`, `/verify` (change email) | Signed in |
+| `POST /api/auth/change-password`, `GET /api/auth/activity` | Signed in |
+| `GET /api/turfs/public`, `/:id`, `/:id/availability` | Public |
+| `GET /api/turfs/mine`, `POST /api/turfs`, `PUT`, `DELETE /api/turfs/:id` | Turf owner |
+| `POST /api/bookings`, `GET /api/bookings/mine`, `POST /api/bookings/:id/cancel` | Signed in |
+| `GET /api/bookings` | Turf owner (own turfs) |
+| `POST /api/payments/create-booking-with-payment`, `/create-order`, `/:id/pay-later`, `/verify` | Signed in |
+| `POST /api/payments/webhook` | Razorpay signature |
+| `GET /api/superadmin/overview`, `/bookings`, `/payments`, `/turfs`, `/users`, `/activity-logs` | Super admin |
+| `GET /api/superadmin/export/:type`, `/pending-transfers`, `POST /mark-owner-paid` | Super admin |
+
+## Known limits
+
+- Request limits (sign-in, bookings) are counted in each server's memory. On a serverless host they are looser than the numbers suggest; a shared store such as Redis would fix that.
+- Turf images are stored in the database as base64. Supabase Storage would be faster.

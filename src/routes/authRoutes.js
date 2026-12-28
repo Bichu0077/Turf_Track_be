@@ -1,610 +1,385 @@
-import express from 'express';
 import crypto from 'crypto';
-import { createClient } from '@supabase/supabase-js';
-import { supabaseAdmin, supabaseAnon, supabaseUrl, supabaseAnonKey } from '../config/database.js';
-import { 
-  pendingRegistrations, 
-  pendingPasswordResets, 
-  pendingResetTokens, 
-  OTP_EXPIRY_SECONDS, 
-  isProduction,
-  userActivities 
-} from '../config/constants.js';
+import express from 'express';
+import { createSignInClient, supabaseAdmin } from '../config/database.js';
+import { MIN_PASSWORD_LENGTH, OTP_EXPIRY_SECONDS } from '../config/constants.js';
+import { asyncHandler } from '../middleware/asyncHandler.js';
 import { auth } from '../middleware/auth.js';
-import { emailExists, getUserByEmail } from '../services/authService.js';
-import { sendOtpEmail } from '../services/emailService.js';
-import { generateOtpCode } from '../utils/otpGenerator.js';
+import { authFloodLimit, loginLimit } from '../middleware/rateLimits.js';
+import {
+  getRole, getSuperadminProblem, getUserByEmail, isValidEmail, normalizeEmail,
+} from '../services/authService.js';
+import { sendEmailChangedNotice, sendOtpEmail } from '../services/emailService.js';
+import {
+  checkCode, consumeVerification, createVerification, getVerification, replaceCode,
+} from '../services/verificationStore.js';
+import { appendUserActivity, getUserActivities } from '../utils/activityLogger.js';
 import { formatDate } from '../utils/dateFormatter.js';
-import { appendUserActivity } from '../utils/activityLogger.js';
+import { getImageProblem } from '../utils/imageUtils.js';
+import { generateOtpCode } from '../utils/otpGenerator.js';
+import { todayAtTurf } from '../utils/timeUtils.js';
 
 const router = express.Router();
-const exposeDevOtp = String(process.env.EXPOSE_DEV_OTP || '').toLowerCase() === 'true';
+const MAX_AVATAR_MB = 1;
+
+const devCode = (code) =>
+  String(process.env.EXPOSE_DEV_OTP || '').toLowerCase() === 'true' ? { devCode: code } : {};
+
+const TOO_MANY_CODES = 'Too many codes requested. Please try again in 15 minutes.';
+
+const passwordProblem = (password) =>
+  typeof password !== 'string' || password.length < MIN_PASSWORD_LENGTH
+    ? `Password must be at least ${MIN_PASSWORD_LENGTH} characters`
+    : null;
+
+// Send a code, reporting a failure instead of leaving the user waiting for it
+async function emailCode(res, email, code) {
+  try {
+    await sendOtpEmail(email, code);
+    return true;
+  } catch (err) {
+    console.error('Failed to send OTP email:', err.message);
+    res.status(502).json({ message: 'We could not send the code by email. Please try again later.' });
+    return false;
+  }
+}
+
+function sessionResponse(session, { name, role }) {
+  const { user } = session;
+  const createdAt = formatDate(user.created_at);
+  return {
+    token: session.access_token,
+    user: {
+      id: user.id, name, email: user.email, role, createdAt, memberSince: createdAt, lastLoginAt: new Date().toISOString(),
+    },
+  };
+}
 
 // Check if an email is already registered
-router.get('/email-available', async (req, res) => {
-  try {
-    const rawEmail = (req.query.email || '').toString();
-    if (!rawEmail) return res.status(400).json({ message: 'Missing email' });
-    const exists = await emailExists(rawEmail);
-    return res.json({ available: !exists });
-  } catch (e) {
-    console.error(e);
-    res.status(500).json({ message: 'Unable to verify email availability' });
+router.get('/email-available', authFloodLimit, asyncHandler(async (req, res) => {
+  const email = normalizeEmail(req.query.email);
+  if (!email) return res.status(400).json({ message: 'Missing email' });
+  res.json({ available: !(await getUserByEmail(email)) });
+}));
+
+// Start registration: create pending registration and send OTP.
+// Everyone signs up as a customer; turf owners are given their role by the platform.
+router.post('/register/start', authFloodLimit, asyncHandler(async (req, res) => {
+  const { name, phone, password } = req.body || {};
+  const email = normalizeEmail(req.body?.email);
+  if (typeof name !== 'string' || !name.trim() || !email || !password) {
+    return res.status(400).json({ message: 'Missing fields' });
   }
-});
+  if (!isValidEmail(email)) return res.status(400).json({ message: 'Invalid email address' });
+  const problem = passwordProblem(password);
+  if (problem) return res.status(400).json({ message: problem });
+  if (await getUserByEmail(email)) return res.status(409).json({ message: 'Account is already registered' });
 
-// Start registration: create pending registration and send OTP
-router.post('/register/start', async (req, res) => {
-  try {
-    const { name, email, phone, password, role } = req.body || {};
-    if (!name || !email || !password) return res.status(400).json({ message: 'Missing fields' });
-    const finalRole = role === 'admin' ? 'admin' : 'user';
-
-    // Prevent starting registration if email already exists
-    const exists = await emailExists(email);
-    if (exists) return res.status(409).json({ message: 'Account is already registered' });
-
-    // Create transaction and OTP
-    const transactionId = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-    const code = generateOtpCode();
-    const now = Date.now();
-    const expiresAt = now + OTP_EXPIRY_SECONDS * 1000;
-
-    // Store pending
-    pendingRegistrations.set(transactionId, { name, email, phone, password, role: finalRole, code, createdAt: now, expiresAt });
-
-    // Attempt to send email
-    try {
-      await sendOtpEmail(email, code);
-    } catch (mailErr) {
-      console.error('Failed to send OTP email:', mailErr);
-      return res.status(500).json({ message: 'Failed to send OTP email. Please try again later.' });
-    }
-
-    res.status(201).json({
-      transactionId,
-      email,
-      expiresInSeconds: OTP_EXPIRY_SECONDS,
-      ...(exposeDevOtp ? { devCode: pendingRegistrations.get(transactionId).code } : {})
-    });
-  } catch (e) {
-    console.error(e);
-    res.status(500).json({ message: e?.message || 'Server error' });
-  }
-});
+  const code = generateOtpCode();
+  const pending = { name: name.trim().slice(0, 100), email, phone: phone ? String(phone).slice(0, 20) : null, password };
+  const transactionId = await createVerification('registration', pending, code);
+  if (!transactionId) return res.status(429).json({ message: TOO_MANY_CODES });
+  if (!(await emailCode(res, email, code))) return;
+  res.status(201).json({ transactionId, email, expiresInSeconds: OTP_EXPIRY_SECONDS, ...devCode(code) });
+}));
 
 // Verify OTP and complete registration
-router.post('/register/verify', async (req, res) => {
-  try {
-    const { transactionId, code, otp, email } = req.body || {};
-    const providedCode = (otp || code || '').toString();
-    if ((!transactionId && !email) || !providedCode) return res.status(400).json({ message: 'Missing transaction or code' });
+router.post('/register/verify', authFloodLimit, asyncHandler(async (req, res) => {
+  const { transactionId, code, otp } = req.body || {};
+  const providedCode = otp || code;
+  if (!transactionId || !providedCode) return res.status(400).json({ message: 'Missing transaction or code' });
 
-    // Find pending by transactionId first; fallback to email lookup for FE compatibility
-    let entryKey = transactionId;
-    let entry = transactionId ? pendingRegistrations.get(transactionId) : undefined;
-    if (!entry && email) {
-      for (const [key, value] of pendingRegistrations.entries()) {
-        if (value.email === email) { entry = value; entryKey = key; break; }
-      }
-    }
-    if (!entry) return res.status(404).json({ message: 'No pending registration found' });
-    if (Date.now() > entry.expiresAt) {
-      pendingRegistrations.delete(entryKey);
-      return res.status(400).json({ message: 'OTP expired. Please resend.' });
-    }
-    if (entry.code !== providedCode) return res.status(400).json({ message: 'Invalid OTP' });
-
-    // Create the user (confirmed) via Admin API
-    const { data: created, error: createError } = await supabaseAdmin.auth.admin.createUser({
-      email: entry.email,
-      password: entry.password,
-      email_confirm: true,
-      user_metadata: { name: entry.name, phone: entry.phone, role: entry.role },
-    });
-    if (createError) return res.status(400).json({ message: createError.message });
-    const newUser = created.user;
-
-    // Ensure a profile row exists
-    await supabaseAdmin.from('profiles').upsert({ id: newUser.id, name: entry.name, phone: entry.phone, role: entry.role });
-
-    // Sign in to mint an access token for the client
-    const { data: signInData, error: signInError } = await supabaseAnon.auth.signInWithPassword({ email: entry.email, password: entry.password });
-    if (signInError || !signInData.session) return res.status(500).json({ message: signInError?.message || 'Failed to create session' });
-
-    // Cleanup
-    pendingRegistrations.delete(entryKey);
-
-    const accessToken = signInData.session.access_token;
-    const userResponse = { 
-      token: accessToken, 
-      user: { 
-        id: newUser.id, 
-        name: entry.name, 
-        email: entry.email, 
-        role: entry.role,
-        createdAt: formatDate(newUser.created_at),
-        memberSince: formatDate(newUser.created_at),
-        lastLoginAt: new Date().toISOString()
-      } 
-    };
-    
-    res.json(userResponse);
-  } catch (e) {
-    console.error(e);
-    res.status(500).json({ message: 'Server error' });
+  const { payload, error } = await checkCode(transactionId, 'registration', providedCode);
+  if (error) return res.status(400).json({ message: error });
+  if (!(await consumeVerification(transactionId))) {
+    return res.status(409).json({ message: 'This code has already been used' });
   }
-});
 
-// Resend OTP for an existing pending registration
-router.post('/register/resend', async (req, res) => {
-  try {
-    const { transactionId, email } = req.body || {};
-    if (!transactionId && !email) return res.status(400).json({ message: 'Missing transaction or email' });
+  const { name, email, phone, password } = payload;
+  const { data: created, error: createError } = await supabaseAdmin.auth.admin.createUser({
+    email,
+    password,
+    email_confirm: true,
+    user_metadata: { name, phone },
+  });
+  if (createError) return res.status(400).json({ message: createError.message });
 
-    // Find pending
-    let entryKey = transactionId;
-    let entry = transactionId ? pendingRegistrations.get(transactionId) : undefined;
-    if (!entry && email) {
-      for (const [key, value] of pendingRegistrations.entries()) {
-        if (value.email === email) { entry = value; entryKey = key; break; }
-      }
-    }
-    if (!entry) return res.status(404).json({ message: 'No pending registration found' });
-
-    // Generate a new code and extend expiry
-    entry.code = generateOtpCode();
-    entry.expiresAt = Date.now() + OTP_EXPIRY_SECONDS * 1000;
-    pendingRegistrations.set(entryKey, entry);
-
-    try {
-      await sendOtpEmail(entry.email, entry.code);
-    } catch (mailErr) {
-      if (isProduction) {
-        console.error('Failed to send OTP email:', mailErr);
-        return res.status(500).json({ message: 'Failed to send OTP. Please try again later.' });
-      }
-    }
-
-    res.json({ expiresInSeconds: OTP_EXPIRY_SECONDS, ...(exposeDevOtp ? { devCode: entry.code } : {}) });
-  } catch (e) {
-    console.error(e);
-    res.status(500).json({ message: 'Server error' });
+  const { error: profileError } = await supabaseAdmin
+    .from('profiles').upsert({ id: created.user.id, name, phone, email, role: 'user' });
+  if (profileError) {
+    // Without a profile the account is unusable, so let the user sign up again
+    await supabaseAdmin.auth.admin.deleteUser(created.user.id);
+    throw profileError;
   }
+
+  const { data, error: signInError } = await createSignInClient().auth.signInWithPassword({ email, password });
+  if (signInError) throw signInError;
+  res.json(sessionResponse(data.session, { name, role: 'user' }));
+}));
+
+// Resend the code for a pending registration or password reset
+const resendCode = (kind) => asyncHandler(async (req, res) => {
+  const { transactionId } = req.body || {};
+  if (!transactionId) return res.status(400).json({ message: 'Missing transaction' });
+  const pending = await getVerification(transactionId, kind);
+  if (!pending) return res.status(404).json({ message: 'This request has expired. Please start again.' });
+
+  const code = generateOtpCode();
+  if (!(await replaceCode(pending, code))) return res.status(429).json({ message: TOO_MANY_CODES });
+  if (!(await emailCode(res, pending.payload.email, code))) return;
+  res.json({ expiresInSeconds: OTP_EXPIRY_SECONDS, ...devCode(code) });
 });
+router.post('/register/resend', authFloodLimit, resendCode('registration'));
+router.post('/forgot-password/resend', authFloodLimit, resendCode('password_reset'));
 
 // Login
-router.post('/login', async (req, res) => {
-  try {
-    const { email, password } = req.body;
-    const { data, error } = await supabaseAnon.auth.signInWithPassword({ email, password });
-    if (error || !data.session) return res.status(401).json({ message: 'Invalid credentials' });
+router.post('/login', authFloodLimit, loginLimit, asyncHandler(async (req, res) => {
+  const email = normalizeEmail(req.body?.email);
+  const { password } = req.body || {};
+  if (!email || typeof password !== 'string') return res.status(400).json({ message: 'Email and password are required' });
 
-    const accessToken = data.session.access_token;
-    const { data: userData } = await supabaseAnon.auth.getUser(accessToken);
-    const meta = userData?.user?.user_metadata || {};
-    
-    // Get role from profiles table
-    let userRole = 'user';
-    try {
-      const { data: profile } = await supabaseAdmin
-        .from('profiles')
-        .select('role')
-        .eq('id', userData?.user?.id)
-        .single();
-      
-      if (profile && profile.role) {
-        userRole = profile.role;
-      } else {
-        userRole = (meta.role === 'admin') ? 'admin' : 'user';
-      }
-    } catch (e) {
-      console.error('Error fetching profile role during login:', e);
-      userRole = (meta.role === 'admin') ? 'admin' : 'user';
-    }
-    
-    // Security check for superadmin
-    if (userRole === 'superadmin') {
-      try {
-        const { data: superAdmins, error: saError } = await supabaseAdmin
-          .from('profiles')
-          .select('id')
-          .eq('role', 'superadmin');
-        
-        if (saError) {
-          console.error('Error checking superadmin count during login:', saError);
-          return res.status(500).json({ message: 'Authentication error' });
-        }
-        
-        if (superAdmins.length > 1) {
-          console.error('Multiple superadmin accounts detected during login! IDs:', superAdmins.map(s => s.id));
-          return res.status(403).json({ 
-            message: 'Security violation: Multiple super admin accounts detected. Please contact system administrator.' 
-          });
-        }
-        
-        if (superAdmins.length === 0 || superAdmins[0].id !== userData?.user?.id) {
-          return res.status(403).json({ message: 'Invalid super admin account' });
-        }
-      } catch (e) {
-        console.error('Error in superadmin security check during login:', e);
-        return res.status(500).json({ message: 'Authentication error' });
-      }
-    }
-    
-    const userResponse = { 
-      token: accessToken, 
-      user: { 
-        id: userData?.user?.id, 
-        name: meta.name || '', 
-        email: userData?.user?.email, 
-        role: userRole,
-        createdAt: formatDate(userData?.user?.created_at),
-        memberSince: formatDate(userData?.user?.created_at),
-        lastLoginAt: new Date().toISOString()
-      } 
-    };
-    
-    res.json(userResponse);
-  } catch (e) {
-    res.status(500).json({ message: 'Server error' });
+  const { data, error } = await createSignInClient().auth.signInWithPassword({ email, password });
+  if (error && (error.name === 'AuthRetryableFetchError' || error.status >= 500)) {
+    return res.status(503).json({ message: 'Sign-in is unavailable right now. Please try again.' });
   }
-});
+  if (error || !data.session) return res.status(401).json({ message: 'Invalid credentials' });
+
+  const role = await getRole(data.user.id);
+  const problem = role === 'superadmin' && await getSuperadminProblem(data.user.id);
+  if (problem) return res.status(403).json({ message: problem });
+
+  res.json(sessionResponse(data.session, { name: data.user.user_metadata?.name || '', role }));
+}));
 
 // Start forgot password: create pending reset and send OTP
-router.post('/forgot-password', async (req, res) => {
-  try {
-    const { email } = req.body || {};
-    if (!email) return res.status(400).json({ message: 'Missing email' });
+router.post('/forgot-password', authFloodLimit, asyncHandler(async (req, res) => {
+  const email = normalizeEmail(req.body?.email);
+  if (!email) return res.status(400).json({ message: 'Missing email' });
+  if (!(await getUserByEmail(email))) return res.status(404).json({ message: 'No account found with that email' });
 
-    const user = await getUserByEmail(email);
-    if (!user) {
-      return res.status(404).json({ message: 'No account found with that email' });
-    }
-
-    const transactionId = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-    const code = generateOtpCode();
-    const now = Date.now();
-    const expiresAt = now + OTP_EXPIRY_SECONDS * 1000;
-
-    pendingPasswordResets.set(transactionId, { email: user.email, code, createdAt: now, expiresAt });
-
-    try {
-      await sendOtpEmail(user.email, code);
-    } catch (mailErr) {
-      if (isProduction) {
-        console.error('Failed to send OTP email:', mailErr);
-        return res.status(500).json({ message: 'Failed to send reset code. Please try again later.' });
-      }
-    }
-
-    res.status(201).json({
-      transactionId,
-      email: user.email,
-      expiresInSeconds: OTP_EXPIRY_SECONDS,
-      ...(exposeDevOtp ? { devCode: code } : {})
-    });
-  } catch (e) {
-    console.error(e);
-    res.status(500).json({ message: 'Server error' });
-  }
-});
+  const code = generateOtpCode();
+  const transactionId = await createVerification('password_reset', { email }, code);
+  if (!transactionId) return res.status(429).json({ message: TOO_MANY_CODES });
+  if (!(await emailCode(res, email, code))) return;
+  res.status(201).json({ transactionId, email, expiresInSeconds: OTP_EXPIRY_SECONDS, ...devCode(code) });
+}));
 
 // Verify forgot password OTP -> issue reset token
-router.post('/forgot-password/verify', async (req, res) => {
-  try {
-    const { transactionId, code, otp } = req.body || {};
-    const providedCode = (otp || code || '').toString();
-    if (!transactionId || !providedCode) return res.status(400).json({ message: 'Missing transaction or code' });
+router.post('/forgot-password/verify', authFloodLimit, asyncHandler(async (req, res) => {
+  const { transactionId, code, otp } = req.body || {};
+  const providedCode = otp || code;
+  if (!transactionId || !providedCode) return res.status(400).json({ message: 'Missing transaction or code' });
 
-    const entry = pendingPasswordResets.get(transactionId);
-    if (!entry) return res.status(404).json({ message: 'No pending reset found' });
-    if (Date.now() > entry.expiresAt) {
-      pendingPasswordResets.delete(transactionId);
-      return res.status(400).json({ message: 'OTP expired. Please resend.' });
-    }
-    if (entry.code !== providedCode) return res.status(400).json({ message: 'Invalid OTP' });
-
-    const resetToken = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-    const now = Date.now();
-    const expiresAt = now + OTP_EXPIRY_SECONDS * 1000;
-    pendingResetTokens.set(resetToken, { email: entry.email, createdAt: now, expiresAt });
-
-    // Cleanup OTP entry
-    pendingPasswordResets.delete(transactionId);
-
-    res.json({ resetToken, email: entry.email, expiresInSeconds: OTP_EXPIRY_SECONDS });
-  } catch (e) {
-    console.error(e);
-    res.status(500).json({ message: 'Server error' });
+  const { payload, error } = await checkCode(transactionId, 'password_reset', providedCode);
+  if (error) return res.status(400).json({ message: error });
+  if (!(await consumeVerification(transactionId))) {
+    return res.status(409).json({ message: 'This code has already been used' });
   }
-});
 
-// Resend forgot password OTP
-router.post('/forgot-password/resend', async (req, res) => {
-  try {
-    const { transactionId } = req.body || {};
-    if (!transactionId) return res.status(400).json({ message: 'Missing transaction' });
-
-    const entry = pendingPasswordResets.get(transactionId);
-    if (!entry) return res.status(404).json({ message: 'No pending reset found' });
-
-    entry.code = generateOtpCode();
-    entry.expiresAt = Date.now() + OTP_EXPIRY_SECONDS * 1000;
-    pendingPasswordResets.set(transactionId, entry);
-
-    try {
-      await sendOtpEmail(entry.email, entry.code);
-    } catch (mailErr) {
-      if (isProduction) {
-        console.error('Failed to send OTP email:', mailErr);
-        return res.status(500).json({ message: 'Failed to resend reset code. Please try again later.' });
-      }
-    }
-
-    res.json({ expiresInSeconds: OTP_EXPIRY_SECONDS, ...(exposeDevOtp ? { devCode: entry.code } : {}) });
-  } catch (e) {
-    console.error(e);
-    res.status(500).json({ message: 'Server error' });
-  }
-});
+  const { email } = payload;
+  const resetToken = await createVerification('reset_token', { email });
+  if (!resetToken) return res.status(429).json({ message: TOO_MANY_CODES });
+  res.json({ resetToken, email, expiresInSeconds: OTP_EXPIRY_SECONDS });
+}));
 
 // Perform password reset with reset token
-router.post('/reset-password', async (req, res) => {
-  try {
-    const { resetToken, newPassword } = req.body || {};
-    if (!resetToken || !newPassword) return res.status(400).json({ message: 'Missing reset token or new password' });
-    if (String(newPassword).length < 6) return res.status(400).json({ message: 'Password must be at least 6 characters' });
+router.post('/reset-password', authFloodLimit, asyncHandler(async (req, res) => {
+  const { resetToken, newPassword } = req.body || {};
+  if (!resetToken || !newPassword) return res.status(400).json({ message: 'Missing reset token or new password' });
+  const problem = passwordProblem(newPassword);
+  if (problem) return res.status(400).json({ message: problem });
 
-    const entry = pendingResetTokens.get(resetToken);
-    if (!entry) return res.status(400).json({ message: 'Invalid or expired reset token' });
-    if (Date.now() > entry.expiresAt) {
-      pendingResetTokens.delete(resetToken);
-      return res.status(400).json({ message: 'Invalid or expired reset token' });
-    }
-
-    const user = await getUserByEmail(entry.email);
-    if (!user) return res.status(404).json({ message: 'User not found' });
-
-    const { error: updateError } = await supabaseAdmin.auth.admin.updateUserById(user.id, { password: String(newPassword) });
-    if (updateError) return res.status(400).json({ message: updateError.message });
-
-    // Cleanup reset token after successful update
-    pendingResetTokens.delete(resetToken);
-
-    res.json({ message: 'Password updated' });
-  } catch (e) {
-    console.error(e);
-    res.status(500).json({ message: 'Server error' });
+  const pending = await getVerification(resetToken, 'reset_token');
+  if (!pending) return res.status(400).json({ message: 'Invalid or expired reset token' });
+  const user = await getUserByEmail(pending.payload.email);
+  if (!user) return res.status(404).json({ message: 'User not found' });
+  if (!(await consumeVerification(resetToken))) {
+    return res.status(400).json({ message: 'Invalid or expired reset token' });
   }
-});
+
+  const { error } = await supabaseAdmin.auth.admin.updateUserById(user.id, { password: newPassword });
+  if (error) return res.status(400).json({ message: error.message });
+  res.json({ message: 'Password updated' });
+}));
+
+async function loadUser(userId) {
+  const [authResult, profileResult] = await Promise.all([
+    supabaseAdmin.auth.admin.getUserById(userId),
+    supabaseAdmin
+      .from('profiles')
+      .select('id, name, phone, location, company, role, profile_pic')
+      .eq('id', userId)
+      .maybeSingle(),
+  ]);
+  if (authResult.error) throw authResult.error;
+  if (profileResult.error) throw profileResult.error;
+  if (!profileResult.data) return null;
+
+  const { user } = authResult.data;
+  const createdAt = formatDate(user.created_at);
+  return {
+    ...profileResult.data,
+    email: user.email,
+    avatar: profileResult.data.profile_pic,
+    createdAt,
+    memberSince: createdAt,
+    lastLoginAt: formatDate(user.last_sign_in_at),
+  };
+}
 
 // Get current user
-router.get('/me', auth(), async (req, res) => {
-  try {
-    const { data: userData, error: authError } = await supabaseAdmin.auth.admin.getUserById(req.user.sub);
-    if (authError) return res.status(400).json({ message: authError.message });
-
-    const { data: profileData, error: profileError } = await supabaseAdmin
-      .from('profiles')
-      .select('id, name, phone, location, company, role, profile_pic')
-      .eq('id', req.user.sub)
-      .single();
-    
-    if (profileError) return res.status(400).json({ message: profileError.message });
-
-    const userObj = {
-      ...profileData,
-      email: userData.user.email,
-      avatar: profileData?.profile_pic,
-      createdAt: formatDate(userData.user.created_at),
-      memberSince: formatDate(userData.user.created_at),
-      lastLoginAt: new Date().toISOString()
-    };
-    
-    res.json({ user: userObj });
-  } catch (e) {
-    console.error('Server error:', e);
-    res.status(500).json({ message: 'Server error' });
-  }
-});
+router.get(['/me', '/profile'], auth(), asyncHandler(async (req, res) => {
+  const user = await loadUser(req.user.id);
+  if (!user) return res.status(404).json({ message: 'Profile not found' });
+  res.json({ user });
+}));
 
 // Recent activity endpoint
-router.get('/activity', auth(), async (req, res) => {
-  try {
-    const userId = req.user.sub;
-    const limit = Number(req.query.limit || 20);
-    const list = (userActivities.get(userId) || []).slice(0, Math.max(1, Math.min(100, limit)));
-    res.json({ activities: list });
-  } catch (e) {
-    console.error('Server error fetching activity:', e);
-    res.status(500).json({ message: 'Server error' });
-  }
-});
+router.get('/activity', auth(), asyncHandler(async (req, res) => {
+  res.json({ activities: await getUserActivities(req.user.id, req.query.limit) });
+}));
 
 // Update profile
-router.put('/me', auth(), async (req, res) => {
-  try {
-    const { name, email, phone, location, company, avatar } = req.body;
-    const userId = req.user.sub;
+router.put('/me', auth(), asyncHandler(async (req, res) => {
+  const body = req.body || {};
+  const userId = req.user.id;
 
-    // Validate avatar size if provided
-    if (avatar && typeof avatar === 'string') {
-      if (avatar.startsWith('data:image/')) {
-        const base64Length = avatar.length - (avatar.indexOf(',') + 1);
-        const sizeInBytes = Math.ceil((base64Length * 3) / 4);
-        const sizeInMB = sizeInBytes / (1024 * 1024);
-        
-        if (sizeInMB > 1) {
-          return res.status(400).json({ 
-            message: `Image size (${sizeInMB.toFixed(1)}MB) is too large. Please compress the image or choose a smaller one.` 
-          });
-        }
-      }
-    }
-
-    // Update profile fields
-    if (name !== undefined || phone !== undefined || location !== undefined || company !== undefined || avatar !== undefined) {
-      const profileUpdateFields = {};
-      const { data: currentProfile } = await supabaseAdmin
-        .from('profiles')
-        .select('name, phone, location, company, profile_pic')
-        .eq('id', userId)
-        .single();
-        
-      if (name !== undefined) profileUpdateFields.name = name;
-      if (phone !== undefined) profileUpdateFields.phone = phone;
-      if (location !== undefined) profileUpdateFields.location = location;
-      if (company !== undefined) profileUpdateFields.company = company;
-      if (avatar !== undefined) profileUpdateFields.profile_pic = avatar;
-
-      const { error: profileError } = await supabaseAdmin
-        .from('profiles')
-        .update(profileUpdateFields)
-        .eq('id', userId);
-
-      if (profileError) return res.status(400).json({ message: profileError.message });
-
-      // Log activity
-      const changed = {};
-      if (currentProfile) {
-        if (name !== undefined && currentProfile.name !== name) changed.name = { from: currentProfile.name, to: name };
-        if (phone !== undefined && currentProfile.phone !== phone) changed.phone = { from: currentProfile.phone, to: phone };
-        if (location !== undefined && currentProfile.location !== location) changed.location = { from: currentProfile.location, to: location };
-        if (company !== undefined && currentProfile.company !== company) changed.company = { from: currentProfile.company, to: company };
-        if (avatar !== undefined && currentProfile.profile_pic !== avatar) changed.avatar = { from: currentProfile.profile_pic, to: avatar };
-      }
-      if (Object.keys(changed).length > 0) {
-        appendUserActivity(userId, {
-          type: 'profile_update',
-          message: 'Updated profile information',
-          details: { changed }
-        });
-      }
-    }
-
-    // Update email if provided
-    if (email && email !== req.user.email) {
-      const { error: emailError } = await supabaseAdmin.auth.admin.updateUserById(userId, { email: email });
-      if (emailError) return res.status(400).json({ message: emailError.message });
-      appendUserActivity(userId, {
-        type: 'email_update',
-        message: 'Updated account email',
-        details: { from: req.user.email, to: email }
-      });
-    }
-
-    // Fetch updated profile
-    const { data: updatedProfile, error: fetchError } = await supabaseAdmin
-      .from('profiles')
-      .select('id, name, phone, location, company, role, profile_pic')
-      .eq('id', userId)
-      .single();
-    
-    if (fetchError) return res.status(400).json({ message: fetchError.message });
-    
-    res.json({ 
-      message: 'Profile updated successfully',
-      profile: {
-        ...updatedProfile,
-        avatar: updatedProfile.profile_pic
-      }
-    });
-  } catch (e) {
-    console.error('Server error:', e);
-    res.status(500).json({ message: 'Server error' });
+  const changes = {};
+  for (const field of ['name', 'phone', 'location', 'company']) {
+    if (body[field] === undefined) continue;
+    const value = String(body[field] ?? '').trim();
+    if (value.length > 200) return res.status(400).json({ message: `The ${field} is too long` });
+    changes[field] = value;
   }
-});
+  if (changes.name === '') return res.status(400).json({ message: 'Name is required' });
+  if (body.avatar !== undefined) {
+    const problem = body.avatar ? getImageProblem(body.avatar, MAX_AVATAR_MB) : null;
+    if (problem) return res.status(400).json({ message: problem });
+    changes.profile_pic = body.avatar || null;
+  }
+
+  // The email is how the account is recovered, so changing it needs a code (below)
+  if (body.email !== undefined && normalizeEmail(body.email) !== normalizeEmail(req.user.email)) {
+    return res.status(400).json({ message: 'Please use "Change email" to change your email address' });
+  }
+
+  const changedFields = Object.keys(changes);
+  if (changedFields.length > 0) {
+    const { error } = await supabaseAdmin.from('profiles').update(changes).eq('id', userId);
+    if (error) throw error;
+    await appendUserActivity(userId, {
+      type: 'profile_update',
+      message: 'Updated profile information',
+      details: { fields: changedFields },
+    });
+  }
+  res.json({ message: 'Profile updated successfully', profile: await loadUser(userId) });
+}));
+
+// Start an email change: check the password and send a code to the new address
+router.post('/me/email', authFloodLimit, auth(), asyncHandler(async (req, res) => {
+  const email = normalizeEmail(req.body?.email);
+  const { currentPassword } = req.body || {};
+  if (!isValidEmail(email)) return res.status(400).json({ message: 'Invalid email address' });
+  if (typeof currentPassword !== 'string' || !currentPassword) {
+    return res.status(400).json({ message: 'Current password is required' });
+  }
+  const { error: signInError } = await createSignInClient().auth
+    .signInWithPassword({ email: req.user.email, password: currentPassword });
+  if (signInError) return res.status(400).json({ message: 'Current password is incorrect' });
+  if (await getUserByEmail(email)) return res.status(409).json({ message: 'That email is already in use' });
+
+  const code = generateOtpCode();
+  const transactionId = await createVerification('email_change', { email, userId: req.user.id }, code);
+  if (!transactionId) return res.status(429).json({ message: TOO_MANY_CODES });
+  if (!(await emailCode(res, email, code))) return;
+  res.status(201).json({ transactionId, email, expiresInSeconds: OTP_EXPIRY_SECONDS, ...devCode(code) });
+}));
+
+// Finish an email change with the code
+router.post('/me/email/verify', authFloodLimit, auth(), asyncHandler(async (req, res) => {
+  const { transactionId, code } = req.body || {};
+  if (!transactionId || !code) return res.status(400).json({ message: 'Missing transaction or code' });
+  const { payload, error } = await checkCode(transactionId, 'email_change', code);
+  if (error) return res.status(400).json({ message: error });
+  if (payload.userId !== req.user.id) return res.status(403).json({ message: 'Forbidden' });
+  if (!(await consumeVerification(transactionId))) {
+    return res.status(409).json({ message: 'This code has already been used' });
+  }
+
+  const { email } = payload;
+  const { error: updateError } = await supabaseAdmin.auth.admin
+    .updateUserById(req.user.id, { email, email_confirm: true });
+  if (updateError) return res.status(400).json({ message: updateError.message });
+  const { error: profileError } = await supabaseAdmin.from('profiles').update({ email }).eq('id', req.user.id);
+  if (profileError) console.error('Could not update the profile email:', profileError.message);
+
+  await sendEmailChangedNotice(req.user.email);
+  await appendUserActivity(req.user.id, { type: 'email_update', message: 'Changed account email' });
+  res.json({ message: 'Email changed', profile: await loadUser(req.user.id) });
+}));
 
 // Change password
-router.post('/change-password', auth(), async (req, res) => {
-  try {
-    const { currentPassword, newPassword } = req.body;
-    const userId = req.user.sub;
-
-    if (!currentPassword || !newPassword) {
-      return res.status(400).json({ message: 'Both current password and new password are required' });
-    }
-
-    if (currentPassword === newPassword) {
-      return res.status(400).json({ message: 'New password must be different from current password' });
-    }
-
-    // Verify current password
-    const tempClient = createClient(supabaseUrl, supabaseAnonKey, { auth: { persistSession: false } });
-    const { data: signInData, error: signInError } = await tempClient.auth.signInWithPassword({
-      email: req.user.email,
-      password: currentPassword
-    });
-    
-    if (signInError) {
-      return res.status(400).json({ message: 'Current password is incorrect' });
-    }
-
-    await tempClient.auth.signOut();
-
-    // Update password
-    const { error: passwordError } = await supabaseAdmin.auth.admin.updateUserById(userId, { password: newPassword });
-    
-    if (passwordError) {
-      return res.status(400).json({ message: 'Failed to update password: ' + passwordError.message });
-    }
-
-    appendUserActivity(userId, {
-      type: 'password_change',
-      message: 'Changed account password',
-      details: {}
-    });
-    res.json({ message: 'Password changed successfully' });
-  } catch (e) {
-    console.error('Server error in password change:', e);
-    res.status(500).json({ message: 'Server error: ' + e.message });
+router.post('/change-password', authFloodLimit, auth(), asyncHandler(async (req, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+  if (!currentPassword || !newPassword) {
+    return res.status(400).json({ message: 'Both current password and new password are required' });
   }
-});
-
-// Get profile
-router.get('/profile', auth(), async (req, res) => {
-  try {
-    const userId = req.user.sub;
-    
-    const { data: userData, error: authError } = await supabaseAdmin.auth.admin.getUserById(userId);
-    if (authError) return res.status(400).json({ message: authError.message });
-    
-    const { data: profileData, error: profileError } = await supabaseAdmin
-      .from('profiles')
-      .select('*')
-      .eq('id', userId)
-      .single();
-
-    if (profileError) {
-      if (profileError.code === 'PGRST116') {
-        return res.status(404).json({ message: 'Profile not found' });
-      }
-      return res.status(400).json({ message: profileError.message });
-    }
-
-    const userResponse = {
-      user: {
-        id: profileData.id,
-        name: profileData.name,
-        email: userData.user.email,
-        phone: profileData.phone,
-        company: profileData.company,
-        location: profileData.location,
-        profile_pic: profileData.profile_pic,
-        avatar: profileData.profile_pic,
-        role: profileData.role,
-        createdAt: formatDate(userData.user.created_at),
-        memberSince: formatDate(userData.user.created_at),
-        lastLoginAt: new Date().toISOString()
-      }
-    };
-    
-    res.json(userResponse);
-  } catch (e) {
-    console.error('Server error:', e);
-    res.status(500).json({ message: 'Server error' });
+  const problem = passwordProblem(newPassword);
+  if (problem) return res.status(400).json({ message: problem });
+  if (currentPassword === newPassword) {
+    return res.status(400).json({ message: 'New password must be different from current password' });
   }
-});
+
+  const { error: signInError } = await createSignInClient().auth
+    .signInWithPassword({ email: req.user.email, password: currentPassword });
+  if (signInError) return res.status(400).json({ message: 'Current password is incorrect' });
+
+  const { error } = await supabaseAdmin.auth.admin.updateUserById(req.user.id, { password: newPassword });
+  if (error) return res.status(400).json({ message: `Failed to update password: ${error.message}` });
+
+  await appendUserActivity(req.user.id, { type: 'password_change', message: 'Changed account password' });
+  res.json({ message: 'Password changed successfully' });
+}));
+
+// Delete the account. Personal details are erased, but the bookings stay without
+// them, because turf owners still need their payment history.
+router.delete('/me', auth(), asyncHandler(async (req, res) => {
+  const { id, role } = req.user;
+  if (role === 'superadmin') return res.status(403).json({ message: 'The super admin account cannot be deleted' });
+
+  const [turfs, upcoming] = await Promise.all([
+    supabaseAdmin.from('turfs').select('id').eq('owner', id).limit(1),
+    supabaseAdmin.from('bookings').select('id').eq('user_id', id).eq('booking_status', 'confirmed')
+      .gte('booking_date', todayAtTurf()).limit(1),
+  ]);
+  if (turfs.error || upcoming.error) throw turfs.error || upcoming.error;
+  if (turfs.data.length) return res.status(409).json({ message: 'Please delete your turfs before deleting your account' });
+  if (upcoming.data.length) {
+    return res.status(409).json({ message: 'Please cancel your upcoming bookings before deleting your account' });
+  }
+
+  const email = `deleted-${id}@deleted.invalid`;
+  const updates = [
+    supabaseAdmin.from('bookings').update({ user_name: 'Deleted user', user_email: email, user_phone: '' }).eq('user_id', id),
+    supabaseAdmin.from('profiles')
+      .update({ name: 'Deleted user', email, phone: null, location: null, company: null, profile_pic: null, role: 'user' })
+      .eq('id', id),
+  ];
+  for (const { error } of await Promise.all(updates)) if (error) throw error;
+  await supabaseAdmin.from('user_activities').delete().eq('user_id', id);
+
+  const { error } = await supabaseAdmin.auth.admin.updateUserById(id, {
+    email,
+    email_confirm: true,
+    password: crypto.randomBytes(32).toString('base64url'),
+    user_metadata: { name: null, phone: null },
+    ban_duration: '876000h',
+  });
+  if (error) throw error;
+  const { error: signOutError } = await supabaseAdmin.auth.admin.signOut(req.token, 'global');
+  if (signOutError) console.error('Could not end the sessions of a deleted account:', signOutError.message);
+
+  res.json({ message: 'Account deleted' });
+}));
 
 export default router;

@@ -1,282 +1,96 @@
 import express from 'express';
-import { supabaseAdmin } from '../config/database.js';
+import { fetchAll, supabaseAdmin } from '../config/database.js';
+import { asyncHandler } from '../middleware/asyncHandler.js';
 import { auth } from '../middleware/auth.js';
 import { appendUserActivity } from '../utils/activityLogger.js';
+import { canCancelBooking } from '../utils/timeUtils.js';
 
 const router = express.Router();
 
-// Get pending transfers (paid bookings that need to be paid to owners)
-router.get('/pending-transfers', auth('superadmin'), async (req, res) => {
-  try {
-    console.log('[SuperAdmin] Getting pending transfers by user:', req.user.id);
-    
-    const { data: allBookings, error: allBookingsError } = await supabaseAdmin
-      .from('bookings')
-      .select('*')
-      .order('created_at', { ascending: false });
+/**
+ * Online bookings whose money is owed to turf owners. A booking counts once it
+ * is too late for a refund, so owners are never paid money that goes back.
+ */
+async function getOwedBookings() {
+  const bookings = await fetchAll(() => supabaseAdmin
+    .from('bookings')
+    .select('*, turfs(owner)')
+    .eq('payment_method', 'online')
+    .eq('payment_status', 'completed')
+    .eq('booking_status', 'confirmed')
+    .eq('owner_settlement_status', 'pending')
+    .order('created_at', { ascending: false })
+    .order('id'));
+  return bookings.filter((b) => !canCancelBooking(b.booking_date, b.start_time));
+}
 
-    if (allBookingsError) {
-      console.error('Error fetching all bookings:', allBookingsError);
-      return res.status(400).json({ message: allBookingsError.message });
-    }
+const owedAmount = (b) => Number(b.payout_amount ?? b.total_amount);
 
-    const paidBookings = (allBookings || []).filter(booking => {
-      const isPaid = booking.payment_status === 'completed' || booking.payment_status === 'paid';
-      const notCancelled = booking.booking_status !== 'cancelled';
-      const isOnlinePayment = booking.payment_method === 'online';
-      const isPendingSettlement = booking.owner_settlement_status === 'pending';
-      return isPaid && notCancelled && isOnlinePayment && isPendingSettlement;
-    });
+// Money owed to each turf owner
+router.get('/pending-transfers', auth('superadmin'), asyncHandler(async (req, res) => {
+  const owed = await getOwedBookings();
+  const ownerIds = [...new Set(owed.map((b) => b.turfs.owner))];
+  const { data: owners, error } = await supabaseAdmin.from('profiles').select('id, name, email').in('id', ownerIds);
+  if (error) throw error;
 
-    if (paidBookings.length === 0) {
-      return res.json({ 
-        transfers: [],
-        message: 'No pending online payment settlements found. Cash payments are handled directly at turfs.',
-        debug: {
-          totalBookings: allBookings?.length || 0,
-          filter: 'online payments with pending settlements only'
-        }
-      });
-    }
+  const transfers = ownerIds.map((ownerId) => {
+    const owner = owners.find((o) => o.id === ownerId);
+    const bookings = owed.filter((b) => b.turfs.owner === ownerId);
+    const total = bookings.reduce((sum, b) => sum + owedAmount(b), 0);
+    return {
+      turfOwnerId: ownerId,
+      turfOwnerName: owner?.name || 'Unknown Owner',
+      turfOwnerEmail: owner?.email || '',
+      totalEarnings: total,
+      netAmount: total,
+      bookings: bookings.map((b) => ({
+        id: b.id,
+        userName: b.user_name,
+        userEmail: b.user_email,
+        turfName: b.turf_name,
+        amount: owedAmount(b),
+        bookingDate: b.booking_date,
+        startTime: b.start_time,
+        endTime: b.end_time,
+        createdAt: b.created_at,
+      })),
+    };
+  });
+  res.json({ transfers });
+}));
 
-    const { data: allTurfs, error: turfsError } = await supabaseAdmin
-      .from('turfs')
-      .select('*');
-
-    if (turfsError) {
-      console.error('Error fetching turfs:', turfsError);
-      return res.status(400).json({ message: turfsError.message });
-    }
-
-    const { data: allProfiles, error: profilesError } = await supabaseAdmin
-      .from('profiles')
-      .select('*');
-
-    if (profilesError) {
-      console.error('Error fetching profiles:', profilesError);
-      return res.status(400).json({ message: profilesError.message });
-    }
-
-    const turfMap = {};
-    (allTurfs || []).forEach(turf => {
-      turfMap[turf.id] = turf;
-    });
-
-    const profileMap = {};
-    (allProfiles || []).forEach(profile => {
-      profileMap[profile.id] = profile;
-    });
-
-    const ownerTransfers = {};
-    
-    for (const booking of paidBookings) {
-      const turf = turfMap[booking.turf_id];
-      if (!turf || !turf.owner) {
-        continue;
-      }
-
-      const owner = profileMap[turf.owner];
-      if (!owner) {
-        continue;
-      }
-
-      const ownerId = turf.owner;
-      
-      if (!ownerTransfers[ownerId]) {
-        ownerTransfers[ownerId] = {
-          turfOwnerId: ownerId,
-          turfOwnerName: owner.name || 'Unknown Owner',
-          turfOwnerEmail: owner.email || 'unknown@example.com',
-          bookings: [],
-          totalEarnings: 0,
-          netAmount: 0
-        };
-      }
-      
-      ownerTransfers[ownerId].bookings.push({
-        id: booking.id,
-        userName: booking.user_name,
-        userEmail: booking.user_email,
-        turfName: booking.turf_name,
-        amount: booking.total_amount,
-        bookingDate: booking.booking_date,
-        startTime: booking.start_time,
-        endTime: booking.end_time,
-        createdAt: booking.created_at
-      });
-      
-      ownerTransfers[ownerId].totalEarnings += booking.total_amount || 0;
-    }
-
-    const transfers = Object.values(ownerTransfers).map(transfer => {
-      transfer.netAmount = transfer.totalEarnings;
-      return transfer;
-    });
-
-    res.json({ 
-      transfers,
-      debug: {
-        totalBookings: allBookings?.length || 0,
-        paidBookings: paidBookings.length,
-        totalTurfs: allTurfs?.length || 0,
-        totalProfiles: allProfiles?.length || 0,
-        ownersWithTransfers: transfers.length
-      }
-    });
-
-  } catch (e) {
-    console.error('SuperAdmin pending transfers error:', e);
-    res.status(500).json({ message: 'Server error: ' + e.message });
+// Record that an owner has been paid for the bookings the super admin was shown
+router.post('/mark-owner-paid', auth('superadmin'), asyncHandler(async (req, res) => {
+  const { ownerId, bookingIds } = req.body || {};
+  if (!ownerId || !Array.isArray(bookingIds) || bookingIds.length === 0) {
+    return res.status(400).json({ message: 'Owner ID and booking IDs are required' });
   }
-});
 
-// Mark owner as paid
-router.post('/mark-owner-paid', auth('superadmin'), async (req, res) => {
-  try {
-    const { ownerId, amount } = req.body;
-    console.log('[SuperAdmin] Marking owner as paid:', ownerId, 'amount:', amount, 'by user:', req.user.id);
-    
-    if (!ownerId) {
-      return res.status(400).json({ message: 'Owner ID is required' });
-    }
-
-    const { data: ownerTurfs, error: turfsError } = await supabaseAdmin
-      .from('turfs')
-      .select('id')
-      .eq('owner', ownerId);
-
-    if (turfsError) {
-      console.error('Error fetching owner turfs:', turfsError);
-      return res.status(400).json({ message: turfsError.message });
-    }
-
-    const turfIds = (ownerTurfs || []).map(t => t.id);
-
-    if (turfIds.length === 0) {
-      return res.status(404).json({ message: 'No turfs found for this owner' });
-    }
-
-    const { data: updatedBookings, error: updateError } = await supabaseAdmin
-      .from('bookings')
-      .update({
-        owner_settlement_status: 'completed',
-        settled_at: new Date().toISOString()
-      })
-      .in('turf_id', turfIds)
-      .eq('owner_settlement_status', 'pending')
-      .eq('payment_status', 'completed')
-      .eq('booking_status', 'confirmed')
-      .eq('payment_method', 'online')
-      .select('id, total_amount, payout_amount, turf_name, payment_method');
-
-    if (updateError) {
-      console.error('Error updating settlement status:', updateError);
-      return res.status(400).json({ message: updateError.message });
-    }
-
-    const bookingsCount = updatedBookings?.length || 0;
-    const actualAmount = (updatedBookings || []).reduce((sum, booking) => 
-      sum + (booking.payout_amount || booking.total_amount), 0
-    );
-
-    appendUserActivity(req.user.id, {
-      type: 'superadmin_mark_owner_paid',
-      message: `Marked owner ${ownerId} as paid ₹${actualAmount} for ${bookingsCount} online bookings`,
-      details: { 
-        ownerId, 
-        requestedAmount: amount, 
-        actualAmount,
-        bookingsCount,
-        paymentType: 'online only',
-        timestamp: new Date().toISOString() 
-      }
-    });
-
-    res.json({ 
-      message: `Owner marked as paid successfully. ${bookingsCount} online payment settlements completed.`,
-      ownerId,
-      requestedAmount: amount,
-      actualAmount,
-      bookingsCount,
-      paymentType: 'online only',
-      paidDate: new Date().toISOString()
-    });
-
-  } catch (e) {
-    console.error('SuperAdmin mark owner paid error:', e);
-    res.status(500).json({ message: 'Server error' });
+  const due = (await getOwedBookings()).filter((b) => b.turfs.owner === ownerId && bookingIds.includes(b.id));
+  if (due.length !== new Set(bookingIds).size) {
+    return res.status(409).json({ message: 'These payments have changed. Please refresh and try again.' });
   }
-});
 
-// Get pending settlements view
-router.get('/pending-settlements', auth('superadmin'), async (req, res) => {
-  try {
-    console.log('[SuperAdmin] Getting pending settlements by user:', req.user.id);
-    
-    appendUserActivity(req.user.id, {
-      type: 'superadmin_view_pending_settlements',
-      message: 'Viewed pending owner settlements',
-      details: { timestamp: new Date().toISOString() }
-    });
+  const { data: settled, error } = await supabaseAdmin
+    .from('bookings')
+    .update({ owner_settlement_status: 'completed', settled_at: new Date().toISOString() })
+    .in('id', due.map((b) => b.id))
+    .eq('owner_settlement_status', 'pending')
+    .select('id, total_amount, payout_amount');
+  if (error) throw error;
 
-    const { ownerId } = req.query;
-
-    let query = supabaseAdmin
-      .from('pending_owner_settlements')
-      .select('*')
-      .order('booking_created_at', { ascending: false });
-
-    if (ownerId) {
-      query = query.eq('owner_id', ownerId);
-    }
-
-    const { data, error } = await query;
-    if (error) {
-      console.error('Error fetching pending settlements:', error);
-      return res.status(400).json({ message: error.message });
-    }
-
-    res.json({ 
-      settlements: data || [],
-      total: data?.length || 0
-    });
-
-  } catch (e) {
-    console.error('SuperAdmin pending settlements error:', e);
-    res.status(500).json({ message: 'Server error: ' + e.message });
-  }
-});
-
-// Get settlement summary
-router.get('/settlement-summary', auth('superadmin'), async (req, res) => {
-  try {
-    console.log('[SuperAdmin] Getting settlement summary by user:', req.user.id);
-    
-    appendUserActivity(req.user.id, {
-      type: 'superadmin_view_settlement_summary',
-      message: 'Viewed owner settlement summary',
-      details: { timestamp: new Date().toISOString() }
-    });
-
-    const { data, error } = await supabaseAdmin
-      .from('owner_settlement_summary')
-      .select('*')
-      .order('total_pending_amount', { ascending: false });
-
-    if (error) {
-      console.error('Error fetching settlement summary:', error);
-      return res.status(400).json({ message: error.message });
-    }
-
-    res.json({ 
-      summary: data || [],
-      total: data?.length || 0
-    });
-
-  } catch (e) {
-    console.error('SuperAdmin settlement summary error:', e);
-    res.status(500).json({ message: 'Server error: ' + e.message });
-  }
-});
+  const actualAmount = settled.reduce((sum, b) => sum + owedAmount(b), 0);
+  await appendUserActivity(req.user.id, {
+    type: 'superadmin_mark_owner_paid',
+    message: `Marked an owner as paid ₹${actualAmount} for ${settled.length} online bookings`,
+    details: { ownerId, actualAmount, bookingIds: settled.map((b) => b.id) },
+  });
+  res.json({
+    message: `Owner marked as paid for ${settled.length} online bookings.`,
+    ownerId,
+    actualAmount,
+    bookingsCount: settled.length,
+  });
+}));
 
 export default router;

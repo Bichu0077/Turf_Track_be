@@ -1,339 +1,201 @@
 import express from 'express';
 import { supabaseAdmin } from '../config/database.js';
+import { asyncHandler } from '../middleware/asyncHandler.js';
 import { auth } from '../middleware/auth.js';
 import { mapTurfRowToApi } from '../mappers/turfMapper.js';
-import { timeToMinutes } from '../utils/timeUtils.js';
+import { TENTATIVE_MINUTES } from '../services/bookingService.js';
+import { getImageProblem } from '../utils/imageUtils.js';
 import { calculateDistance } from '../utils/locationUtils.js';
+import { endTimeToMinutes, timeToMinutes, todayAtTurf } from '../utils/timeUtils.js';
 
 const router = express.Router();
+const MAX_IMAGE_MB = 5;
+const INVALID_ID = '22P02';
 
-// Get all public turfs
-router.get('/public', async (req, res) => {
-  try {
-    console.log('[GET /api/turfs/public] Request received with query:', req.query);
-    const { lat, lon, radius } = req.query;
-    
-    const { data, error } = await supabaseAdmin
-      .from('turfs')
-      .select('*')
-      .order('created_at', { ascending: false });
-      
-    console.log('[GET /api/turfs/public] Database query result:', { 
-      dataCount: data?.length || 0, 
-      error: error?.message || null 
-    });
-      
-    if (error) return res.status(400).json({ message: error.message });
+async function findTurf(id) {
+  const { data, error } = await supabaseAdmin.from('turfs').select('*').eq('id', id).maybeSingle();
+  if (error && error.code !== INVALID_ID) throw error;
+  return data || null;
+}
 
-    let turfs = (data || []).map(mapTurfRowToApi);
-    console.log('[GET /api/turfs/public] Mapped turfs count:', turfs.length);
-
-    // If location filtering is requested, filter by radius
-    if (lat && lon && radius) {
-      const userLat = parseFloat(lat);
-      const userLon = parseFloat(lon);
-      const filterRadius = parseFloat(radius);
-
-      turfs = turfs.filter(turf => {
-        const turfLocation = turf.locationCoordinates;
-        if (typeof turfLocation === 'object' && 
-            turfLocation.latitude && 
-            turfLocation.longitude) {
-          const distance = calculateDistance(
-            userLat, 
-            userLon, 
-            turfLocation.latitude, 
-            turfLocation.longitude
-          );
-          return distance <= filterRadius;
-        }
-        return true; // Include turfs without coordinates
-      });
-    }
-
-    console.log('[GET /api/turfs/public] Final turfs count after filtering:', turfs.length);
-    res.json({ turfs });
-  } catch (e) {
-    console.error('Error fetching public turfs:', e);
-    res.status(500).json({ message: 'Server error' });
+/**
+ * Validate a turf form. Returns { error } or { fields } ready for the database.
+ * Fields that were not sent are left out, so an update keeps their old values.
+ */
+function parseTurf(body, existing = null) {
+  const { name, location, description, images, pricePerHour, operatingHours, amenities } = body || {};
+  if (typeof name !== 'string' || !name.trim() || !location || !pricePerHour) {
+    return { error: 'Name, location, and price per hour are required' };
   }
-});
+  const price = Number(pricePerHour);
+  if (!Number.isFinite(price) || price <= 0) return { error: 'Price per hour must be more than 0' };
+
+  const time = /^([01]\d|2[0-3]):[0-5]\d$/;
+  const { open, close } = operatingHours || {};
+  if (!time.test(open) || !time.test(close)) return { error: 'Operating hours (open and close) are required' };
+  if (open === close && open !== '00:00') return { error: 'Opening and closing times must be different' };
+
+  const address = typeof location === 'string' ? location.trim() : String(location.address || '').trim();
+  if (!address) return { error: 'Invalid location format' };
+
+  let coordinates = null;
+  if (typeof location === 'object') {
+    const latitude = parseFloat(location.latitude);
+    const longitude = parseFloat(location.longitude);
+    if (Math.abs(latitude) <= 90 && Math.abs(longitude) <= 180) coordinates = { address, latitude, longitude };
+  }
+  // The address alone was sent back unchanged, so the saved map position still applies
+  const saved = existing?.location_coordinates;
+  if (!coordinates && saved?.address === address) coordinates = saved;
+
+  const fields = {
+    name: name.trim(),
+    location: address,
+    location_coordinates: coordinates,
+    price_per_hour: price,
+    operating_hours: { open, close },
+  };
+  if (description !== undefined) fields.description = String(description || '');
+  if (amenities !== undefined) {
+    if (!Array.isArray(amenities)) return { error: 'Invalid amenities' };
+    fields.amenities = amenities.map((a) => String(a).trim()).filter(Boolean);
+  }
+  if (images !== undefined) {
+    if (!Array.isArray(images)) return { error: 'Invalid images' };
+    fields.images = images.filter(Boolean);
+    const problem = fields.images.map((image) => getImageProblem(image, MAX_IMAGE_MB)).find(Boolean);
+    if (problem) return { error: problem };
+  }
+  return { fields };
+}
+
+// Get all public turfs, optionally only those within a radius (km) of a point
+router.get('/public', asyncHandler(async (req, res) => {
+  const { data, error } = await supabaseAdmin.from('turfs').select('*').order('created_at', { ascending: false });
+  if (error) throw error;
+
+  // Images are stored inline, so the list only carries the cover image
+  let turfs = data.map((row) => {
+    const turf = mapTurfRowToApi(row);
+    return { ...turf, images: turf.images.slice(0, 1) };
+  });
+
+  const [lat, lon, radius] = [req.query.lat, req.query.lon, req.query.radius].map(parseFloat);
+  if ([lat, lon, radius].every(Number.isFinite)) {
+    turfs = turfs.filter(({ locationCoordinates: { latitude, longitude } }) =>
+      latitude !== null && longitude !== null && calculateDistance(lat, lon, latitude, longitude) <= radius);
+  }
+  res.json({ turfs });
+}));
 
 // Get turfs owned by current user
-router.get('/mine', auth('admin'), async (req, res) => {
-  try {
-    const { data, error } = await supabaseAdmin
-      .from('turfs')
-      .select('*')
-      .eq('owner', req.user.sub)
-      .order('created_at', { ascending: false });
-    
-    if (error) {
-      console.error('Fetch mine error:', error);
-      return res.status(400).json({ message: error.message });
-    }
-    
-    res.json({ turfs: (data || []).map(mapTurfRowToApi) });
-  } catch (e) {
-    console.error('Error fetching user turfs:', e);
-    res.status(500).json({ message: 'Server error' });
-  }
-});
+router.get('/mine', auth('admin'), asyncHandler(async (req, res) => {
+  const { data, error } = await supabaseAdmin
+    .from('turfs')
+    .select('*')
+    .eq('owner', req.user.sub)
+    .order('created_at', { ascending: false });
+  if (error) throw error;
+  res.json({ turfs: data.map(mapTurfRowToApi) });
+}));
 
 // Get single turf by ID
-router.get('/:id', async (req, res) => {
-  try {
-    const { data, error } = await supabaseAdmin
-      .from('turfs')
-      .select('*')
-      .eq('id', req.params.id)
-      .single();
-    
-    if (error && error.code === 'PGRST116') {
-      return res.status(404).json({ message: 'Turf not found' });
-    }
-    if (error) {
-      console.error('Fetch turf error:', error);
-      return res.status(400).json({ message: error.message });
-    }
-    
-    res.json({ turf: mapTurfRowToApi(data) });
-  } catch (e) {
-    console.error('Error fetching turf:', e);
-    res.status(500).json({ message: 'Server error' });
-  }
-});
+router.get('/:id', asyncHandler(async (req, res) => {
+  const turf = await findTurf(req.params.id);
+  if (!turf) return res.status(404).json({ message: 'Turf not found' });
+  res.json({ turf: mapTurfRowToApi(turf) });
+}));
 
-// Get turf availability
-router.get('/:id/availability', async (req, res) => {
-  try {
-    const turfId = req.params.id;
-    const date = req.query.date;
-    if (!date) return res.status(400).json({ message: 'date (YYYY-MM-DD) is required' });
-    
-    const { data, error } = await supabaseAdmin
-      .from('bookings')
-      .select('start_time, end_time, booking_status')
-      .eq('turf_id', turfId)
-      .eq('booking_date', date)
-      .neq('booking_status', 'cancelled');
-      
-    if (error) return res.status(400).json({ message: error.message });
-    
-    const bookedTimes = [];
-    (data || []).forEach(b => {
-      const s = timeToMinutes(b.start_time);
-      const e = timeToMinutes(b.end_time);
-      for (let m = s; m < e; m += 60) {
-        const hh = String(Math.floor(m / 60)).padStart(2, '0');
-        bookedTimes.push(`${hh}:00`);
+// Get the hours that are already booked on a date
+router.get('/:id/availability', asyncHandler(async (req, res) => {
+  const { date } = req.query;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(date))) {
+    return res.status(400).json({ message: 'date (YYYY-MM-DD) is required' });
+  }
+
+  const { data, error } = await supabaseAdmin
+    .from('bookings')
+    .select('start_time, end_time, booking_status, created_at')
+    .eq('turf_id', req.params.id)
+    .eq('booking_date', date)
+    .neq('booking_status', 'cancelled');
+  if (error?.code === INVALID_ID) return res.status(404).json({ message: 'Turf not found' });
+  if (error) throw error;
+
+  const cutoff = Date.now() - TENTATIVE_MINUTES * 60 * 1000;
+  const bookedTimes = new Set();
+  data
+    .filter((b) => b.booking_status !== 'tentative' || Date.parse(b.created_at) >= cutoff)
+    .forEach((b) => {
+      const firstHour = Math.floor(timeToMinutes(b.start_time) / 60);
+      for (let hour = firstHour; hour * 60 < endTimeToMinutes(b.end_time); hour += 1) {
+        bookedTimes.add(`${String(hour).padStart(2, '0')}:00`);
       }
     });
-    
-    res.json({ bookedTimes: Array.from(new Set(bookedTimes)) });
-  } catch (e) {
-    console.error('Error fetching availability:', e);
-    res.status(500).json({ message: 'Server error' });
-  }
-});
+  res.json({ bookedTimes: [...bookedTimes] });
+}));
 
 // Create turf
-router.post('/', auth('admin'), async (req, res) => {
-  try {
-    const { name, location, description, images, pricePerHour, operatingHours, amenities } = req.body;
-    
-    // Validate required fields
-    if (!name || !location || !pricePerHour) {
-      return res.status(400).json({ message: 'Name, location, and price per hour are required' });
-    }
+router.post('/', auth('admin'), asyncHandler(async (req, res) => {
+  const { error: invalid, fields } = parseTurf(req.body);
+  if (invalid) return res.status(400).json({ message: invalid });
 
-    if (!operatingHours || !operatingHours.open || !operatingHours.close) {
-      return res.status(400).json({ message: 'Operating hours (open and close) are required' });
-    }
-
-    // Validate images
-    if (images && Array.isArray(images)) {
-      for (const image of images) {
-        if (image && typeof image === 'string' && image.startsWith('data:image/')) {
-          const base64Length = image.length - (image.indexOf(',') + 1);
-          const sizeInBytes = Math.ceil((base64Length * 3) / 4);
-          const sizeInMB = sizeInBytes / (1024 * 1024);
-          
-          if (sizeInMB > 5) {
-            return res.status(400).json({ 
-              message: `Image size (${sizeInMB.toFixed(1)}MB) is too large. Please compress the image or choose a smaller one.` 
-            });
-          }
-        }
-      }
-    }
-
-    // Prepare location data
-    let locationString = '';
-    let locationCoordinates = null;
-
-    if (typeof location === 'string') {
-      locationString = location;
-    } else if (location && typeof location === 'object' && location.address) {
-      locationString = location.address;
-      locationCoordinates = {
-        address: location.address,
-        latitude: parseFloat(location.latitude),
-        longitude: parseFloat(location.longitude)
-      };
-    } else {
-      return res.status(400).json({ message: 'Invalid location format' });
-    }
-
-    const payload = {
-      name: name.trim(),
-      location: locationString,
-      location_coordinates: locationCoordinates,
-      description: description || '',
-      images: Array.isArray(images) ? images.filter(img => img && img.trim()) : [],
-      price_per_hour: Number(pricePerHour),
-      operating_hours: operatingHours,
-      amenities: Array.isArray(amenities) ? amenities.filter(a => a.trim()) : [],
-      owner: req.user.sub,
-    };
-
-    const { data, error } = await supabaseAdmin.from('turfs').insert(payload).select().single();
-    if (error) {
-      console.error('Database error:', error);
-      return res.status(400).json({ message: error.message });
-    }
-    
-    res.status(201).json({ turf: mapTurfRowToApi(data) });
-  } catch (e) {
-    console.error('Error creating turf:', e);
-    res.status(500).json({ message: 'Server error' });
-  }
-});
+  const { data, error } = await supabaseAdmin
+    .from('turfs')
+    .insert({ ...fields, owner: req.user.sub })
+    .select()
+    .single();
+  if (error) throw error;
+  res.status(201).json({ turf: mapTurfRowToApi(data) });
+}));
 
 // Update turf
-router.put('/:id', auth('admin'), async (req, res) => {
-  try {
-    const { name, location, description, images, pricePerHour, operatingHours, amenities } = req.body;
-    
-    // Validate required fields
-    if (!name || !location || !pricePerHour) {
-      return res.status(400).json({ message: 'Name, location, and price per hour are required' });
-    }
-
-    if (!operatingHours || !operatingHours.open || !operatingHours.close) {
-      return res.status(400).json({ message: 'Operating hours (open and close) are required' });
-    }
-
-    // Validate images
-    if (images && Array.isArray(images)) {
-      for (const image of images) {
-        if (image && typeof image === 'string' && image.startsWith('data:image/')) {
-          const base64Length = image.length - (image.indexOf(',') + 1);
-          const sizeInBytes = Math.ceil((base64Length * 3) / 4);
-          const sizeInMB = sizeInBytes / (1024 * 1024);
-          
-          if (sizeInMB > 5) {
-            return res.status(400).json({ 
-              message: `Image size (${sizeInMB.toFixed(1)}MB) is too large. Please compress the image or choose a smaller one.` 
-            });
-          }
-        }
-      }
-    }
-
-    // Check ownership
-    const { data: existingTurf, error: fetchError } = await supabaseAdmin
-      .from('turfs')
-      .select('owner')
-      .eq('id', req.params.id)
-      .single();
-
-    if (fetchError && fetchError.code === 'PGRST116') {
-      return res.status(404).json({ message: 'Turf not found' });
-    }
-    if (fetchError) return res.status(400).json({ message: fetchError.message });
-
-    if (existingTurf.owner !== req.user.sub) {
-      return res.status(403).json({ message: 'Not authorized to update this turf' });
-    }
-
-    // Prepare location data
-    let locationString = '';
-    let locationCoordinates = null;
-
-    if (typeof location === 'string') {
-      locationString = location;
-    } else if (location && typeof location === 'object' && location.address) {
-      locationString = location.address;
-      locationCoordinates = {
-        address: location.address,
-        latitude: parseFloat(location.latitude),
-        longitude: parseFloat(location.longitude)
-      };
-    }
-
-    const payload = {
-      name: name.trim(),
-      location: locationString,
-      location_coordinates: locationCoordinates,
-      description: description || '',
-      images: Array.isArray(images) ? images.filter(img => img && img.trim()) : [],
-      price_per_hour: Number(pricePerHour),
-      operating_hours: operatingHours,
-      amenities: Array.isArray(amenities) ? amenities.filter(a => a.trim()) : []
-    };
-
-    const { data, error } = await supabaseAdmin
-      .from('turfs')
-      .update(payload)
-      .eq('id', req.params.id)
-      .eq('owner', req.user.sub)
-      .select()
-      .single();
-
-    if (error) {
-      console.error('Update error:', error);
-      return res.status(400).json({ message: error.message });
-    }
-    
-    res.json({ turf: mapTurfRowToApi(data) });
-  } catch (e) {
-    console.error('Error updating turf:', e);
-    res.status(500).json({ message: 'Server error' });
+router.put('/:id', auth('admin'), asyncHandler(async (req, res) => {
+  const existing = await findTurf(req.params.id);
+  if (!existing) return res.status(404).json({ message: 'Turf not found' });
+  if (existing.owner !== req.user.sub) {
+    return res.status(403).json({ message: 'Not authorized to update this turf' });
   }
-});
 
-// Delete turf
-router.delete('/:id', auth('admin'), async (req, res) => {
-  try {
-    // Check ownership
-    const { data: existingTurf, error: fetchError } = await supabaseAdmin
-      .from('turfs')
-      .select('owner, name')
-      .eq('id', req.params.id)
-      .single();
+  const { error: invalid, fields } = parseTurf(req.body, existing);
+  if (invalid) return res.status(400).json({ message: invalid });
 
-    if (fetchError && fetchError.code === 'PGRST116') {
-      return res.status(404).json({ message: 'Turf not found' });
-    }
-    if (fetchError) return res.status(400).json({ message: fetchError.message });
+  const { data, error } = await supabaseAdmin
+    .from('turfs')
+    .update(fields)
+    .eq('id', existing.id)
+    .select()
+    .single();
+  if (error) throw error;
+  res.json({ turf: mapTurfRowToApi(data) });
+}));
 
-    if (existingTurf.owner !== req.user.sub) {
-      return res.status(403).json({ message: 'Not authorized to delete this turf' });
-    }
-
-    const { error } = await supabaseAdmin
-      .from('turfs')
-      .delete()
-      .eq('id', req.params.id)
-      .eq('owner', req.user.sub);
-
-    if (error) return res.status(400).json({ message: error.message });
-    res.json({ message: 'Turf deleted successfully' });
-  } catch (e) {
-    console.error('Error deleting turf:', e);
-    res.status(500).json({ message: 'Server error' });
+// Delete turf. Its bookings are deleted with it, so customers who have paid or
+// are due to play, and money still owed to the owner, have to be settled first.
+router.delete('/:id', auth('admin'), asyncHandler(async (req, res) => {
+  const turf = await findTurf(req.params.id);
+  if (!turf) return res.status(404).json({ message: 'Turf not found' });
+  if (turf.owner !== req.user.sub) {
+    return res.status(403).json({ message: 'Not authorized to delete this turf' });
   }
-});
+
+  const confirmed = () => supabaseAdmin
+    .from('bookings').select('id').eq('turf_id', turf.id).eq('booking_status', 'confirmed').limit(1);
+  const [upcoming, unsettled] = await Promise.all([
+    confirmed().gte('booking_date', todayAtTurf()),
+    confirmed().eq('payment_method', 'online').eq('owner_settlement_status', 'pending'),
+  ]);
+  if (upcoming.error || unsettled.error) throw upcoming.error || unsettled.error;
+  if (upcoming.data.length) {
+    return res.status(409).json({ message: 'This turf has upcoming bookings, so it cannot be deleted yet' });
+  }
+  if (unsettled.data.length) {
+    return res.status(409).json({ message: 'This turf has payments that have not been paid out to you yet' });
+  }
+
+  const { error } = await supabaseAdmin.from('turfs').delete().eq('id', turf.id);
+  if (error) throw error;
+  res.json({ message: 'Turf deleted successfully' });
+}));
 
 export default router;

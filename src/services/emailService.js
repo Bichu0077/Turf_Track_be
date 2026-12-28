@@ -1,138 +1,127 @@
 import nodemailer from 'nodemailer';
 import { OTP_EXPIRY_SECONDS } from '../config/constants.js';
 
+const SEND_TIMEOUT_MS = 10000;
+
 function getMailFrom() {
-  const smtpUser = process.env.SMTP_USER;
-  if (smtpUser) return smtpUser;
-
-  const explicitFrom = process.env.MAIL_FROM || process.env.RESEND_FROM;
-  if (explicitFrom) return explicitFrom;
-
-  return `Turf Track <no-reply@${process.env.SUPABASE_URL?.replace(/^https?:\/\//, '') || 'local'}>`;
+  return process.env.MAIL_FROM || process.env.SMTP_USER || 'Turf Track <onboarding@resend.dev>';
 }
 
-async function sendWithResend(toEmail, code) {
-  const apiKey = process.env.RESEND_API_KEY;
-  if (!apiKey) {
-    throw new Error('RESEND_API_KEY is missing');
-  }
-
-  const from = process.env.RESEND_FROM || getMailFrom();
+async function sendWithResend(message) {
   const response = await fetch('https://api.resend.com/emails', {
     method: 'POST',
     headers: {
-      'Authorization': `Bearer ${apiKey}`,
+      'Authorization': `Bearer ${process.env.RESEND_API_KEY}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({
-      from,
-      to: [toEmail],
-      subject: 'Your verification code',
-      text: `Your OTP code: ${code}\n\nIt expires in ${Math.floor(OTP_EXPIRY_SECONDS / 60)} minutes.`,
-      html: `<p>Your OTP code: <strong>${code}</strong></p><p>It expires in ${Math.floor(OTP_EXPIRY_SECONDS / 60)} minutes.</p>`,
-    }),
+    body: JSON.stringify({ from: process.env.RESEND_FROM || getMailFrom(), ...message, to: [message.to] }),
+    signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
   });
-
   if (!response.ok) {
     const details = await response.text().catch(() => '');
     throw new Error(`Resend API error ${response.status}: ${details}`);
   }
-
-  const result = await response.json().catch(() => ({}));
-  console.log(`OTP email sent via Resend to ${toEmail} id=${result?.id || 'unknown'}`);
-  return result;
 }
 
-function buildSmtpTransport() {
-  const host = process.env.SMTP_HOST;
-  const port = Number(process.env.SMTP_PORT || 587);
-  const secure = String(process.env.SMTP_SECURE).toLowerCase() === 'true';
-  const user = process.env.SMTP_USER;
-  const pass = process.env.SMTP_PASS;
-
-  if (!host || !user || !pass) {
-    throw new Error('SMTP_HOST, SMTP_USER, and SMTP_PASS must be set for SMTP delivery');
-  }
-
-  return nodemailer.createTransport({
-    host,
-    port,
-    secure,
-    auth: { user, pass },
-    tls: { rejectUnauthorized: false },
+async function sendWithSmtp(message) {
+  const transporter = nodemailer.createTransport({
+    host: process.env.SMTP_HOST,
+    port: Number(process.env.SMTP_PORT || 587),
+    secure: String(process.env.SMTP_SECURE).toLowerCase() === 'true',
+    auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
+    connectionTimeout: SEND_TIMEOUT_MS,
+    greetingTimeout: SEND_TIMEOUT_MS,
+    socketTimeout: SEND_TIMEOUT_MS,
   });
+  try {
+    // Gmail only sends as the signed-in account, so that address is always the sender
+    await transporter.sendMail({
+      from: process.env.SMTP_USER, ...message, to: { name: '', address: message.to },
+    });
+  } catch (err) {
+    if (err?.code === 'EAUTH') {
+      throw new Error('SMTP sign-in failed. For Gmail, set SMTP_PASS to a valid App Password.', { cause: err });
+    }
+    throw err;
+  } finally {
+    transporter.close();
+  }
 }
 
-async function sendWithSmtp(toEmail, code) {
-  const transporter = buildSmtpTransport();
-  const from = getMailFrom();
+/**
+ * Send an email with the configured provider
+ */
+export async function sendEmail(message) {
+  const provider = String(process.env.EMAIL_PROVIDER || '').trim().toLowerCase();
+  const hasResend = Boolean(process.env.RESEND_API_KEY);
+  const hasSmtp = Boolean(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS);
 
-  try {
-    await transporter.verify();
-  } catch (err) {
-    console.error('SMTP verify failed:', err);
-    const message = String(err?.message || '');
-    if (/535|authentication|auth|username and password/i.test(message)) {
-      throw new Error('Gmail SMTP authentication failed. Replace SMTP_PASS with a valid Google App Password and restart the backend.');
+  if (hasResend && (provider === 'resend' || !hasSmtp)) {
+    try {
+      return await sendWithResend(message);
+    } catch (err) {
+      if (!hasSmtp) throw err;
+      console.warn('Resend failed; falling back to SMTP.', err.message);
     }
-    throw err;
   }
-
-  try {
-    const info = await transporter.sendMail({
-      from,
-      to: toEmail,
-      subject: 'Your verification code',
-      text: `Your OTP code: ${code}`,
-      html: `<p>Your OTP code: <strong>${code}</strong></p><p>It expires in ${Math.floor(OTP_EXPIRY_SECONDS / 60)} minutes.</p>`,
-    });
-
-    console.log(`OTP email sent via SMTP to ${toEmail} messageId=${info.messageId}`);
-    return info;
-  } catch (err) {
-    console.error('SMTP sendMail failed:', err);
-    const message = String(err?.message || '');
-    if (/535|authentication|auth|username and password/i.test(message)) {
-      throw new Error('Gmail SMTP authentication failed. Replace SMTP_PASS with a valid Google App Password and restart the backend.');
-    }
-    throw err;
-  }
+  if (hasSmtp) return sendWithSmtp(message);
+  throw new Error('No email provider configured. Set SMTP_* or RESEND_API_KEY.');
 }
 
 /**
  * Send OTP email to user
  */
 export async function sendOtpEmail(toEmail, code) {
+  const expires = `It expires in ${Math.floor(OTP_EXPIRY_SECONDS / 60)} minutes.`;
+  await sendEmail({
+    to: toEmail,
+    subject: 'Your verification code',
+    text: `Your OTP code: ${code}\n\n${expires}`,
+    html: `<p>Your OTP code: <strong>${code}</strong></p><p>${expires}</p>`,
+  });
+}
+
+/**
+ * Tell a user, at their old address, that their account email was changed
+ */
+export async function sendEmailChangedNotice(oldEmail) {
   try {
-    const provider = String(process.env.EMAIL_PROVIDER || '').trim().toLowerCase();
-    const hasResend = Boolean(process.env.RESEND_API_KEY);
-    const hasSmtp = Boolean(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS);
-
-    if (provider === 'resend' && hasResend) {
-      try {
-        return await sendWithResend(toEmail, code);
-      } catch (err) {
-        const message = String(err?.message || err);
-        const canFallback = hasSmtp && /validation_error|verify a domain|testing emails/i.test(message);
-        if (canFallback) {
-          console.warn('Resend rejected this recipient; falling back to SMTP.', message);
-          return await sendWithSmtp(toEmail, code);
-        }
-        throw err;
-      }
-    }
-
-    if (provider === 'smtp' || hasSmtp) {
-      return await sendWithSmtp(toEmail, code);
-    }
-
-    if (hasResend) {
-      return await sendWithResend(toEmail, code);
-    }
-
-    throw new Error('No email provider configured. Set SMTP_* or RESEND_API_KEY.');
+    await sendEmail({
+      to: oldEmail,
+      subject: 'Your account email was changed',
+      text: 'The email address of your TurfTrack account was just changed. If this was not you, please contact support.',
+    });
   } catch (err) {
-    console.error('Failed to send OTP email:', err);
-    throw err;
+    console.error('Could not send the email change notice:', err.message);
+  }
+}
+
+/**
+ * Tell a customer about their booking. The booking has already been saved, so
+ * a failed email is logged and never reported as a failed booking.
+ */
+export async function sendBookingEmail(booking, event) {
+  const time = (t) => String(t).slice(0, 5);
+  const lines = [
+    `Turf: ${booking.turf_name}`,
+    `Date: ${booking.booking_date}`,
+    `Time: ${time(booking.start_time)} - ${time(booking.end_time)}`,
+    `Amount: Rs. ${Number(booking.total_amount)}`,
+    `Booking ID: ${booking.id}`,
+  ];
+  if (event === 'cancelled') {
+    const refund = Number(booking.refund_amount || 0);
+    lines.push(refund > 0 ? `Refund: Rs. ${refund}` : 'No refund is due for this booking.');
+  } else {
+    lines.push(booking.payment_status === 'completed' ? 'Payment received.' : 'Please pay at the turf.');
+  }
+  try {
+    await sendEmail({
+      to: booking.user_email,
+      subject: event === 'cancelled' ? 'Your booking is cancelled' : 'Your booking is confirmed',
+      text: lines.join('\n'),
+    });
+  } catch (err) {
+    console.error(`Could not send the ${event} email for booking ${booking.id}:`, err.message);
   }
 }
