@@ -31,8 +31,6 @@ async function listAllUsers() {
 export async function getUserFromAuthHeader(req) {
   const authHeader = req.headers.authorization || '';
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
-  console.log('[getUserFromAuthHeader] Authorization header:', authHeader);
-  console.log('[getUserFromAuthHeader] Extracted token:', token);
   
   if (!token) {
     console.error('[getUserFromAuthHeader] Missing token');

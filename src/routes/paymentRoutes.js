@@ -3,7 +3,7 @@ import { supabaseAdmin } from '../config/database.js';
 import { razorpay, razorpayKeyId } from '../config/razorpay.js';
 import { auth } from '../middleware/auth.js';
 import { mapBookingRowToApi } from '../mappers/bookingMapper.js';
-import { verifyRazorpaySignature } from '../utils/paymentUtils.js';
+import { calculateBookingTotal, verifyRazorpaySignature } from '../utils/paymentUtils.js';
 import { timeToMinutes } from '../utils/timeUtils.js';
 
 const router = express.Router();
@@ -26,7 +26,6 @@ router.post('/create-booking-with-payment', auth(), async (req, res) => {
       date,
       startTime,
       endTime,
-      totalAmount,
       userName,
       userEmail,
       userPhone,
@@ -67,8 +66,11 @@ router.post('/create-booking-with-payment', auth(), async (req, res) => {
     
     if (conflict) return res.status(409).json({ message: 'Selected time overlaps an existing booking' });
 
-    const durationHours = (eMin - sMin) / 60;
-    const computedTotal = Number(totalAmount ?? (Number(turfRow.price_per_hour) * durationHours));
+    // The price always comes from the turf's rate, never from the client
+    const computedTotal = calculateBookingTotal(turfRow.price_per_hour, sMin, eMin);
+    if (computedTotal === null) {
+      return res.status(400).json({ message: 'This turf does not have a valid price' });
+    }
 
     const timestamp = Date.now().toString();
     const shortReceipt = `new_${timestamp}`.slice(0, 40);
@@ -131,10 +133,10 @@ router.post('/create-order', auth(), async (req, res) => {
       return res.status(503).json({ message: 'Payment service unavailable' });
     }
 
-    const { bookingId, amount } = req.body;
+    const { bookingId } = req.body;
     
-    if (!bookingId || !amount) {
-      return res.status(400).json({ message: 'Missing bookingId or amount' });
+    if (!bookingId) {
+      return res.status(400).json({ message: 'Missing bookingId' });
     }
 
     const { data: booking, error: bookingError } = await supabaseAdmin
@@ -161,7 +163,7 @@ router.post('/create-order', auth(), async (req, res) => {
     const shortReceipt = `bk_${timestamp}_${bookingIdSuffix}`.slice(0, 40);
     
     const options = {
-      amount: Math.round(amount * 100),
+      amount: Math.round(booking.total_amount * 100),
       currency: 'INR',
       receipt: shortReceipt,
       notes: {
