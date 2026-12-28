@@ -2,7 +2,7 @@ import express from 'express';
 import { fetchAll, supabaseAdmin } from '../config/database.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
 import { auth } from '../middleware/auth.js';
-import { mapBookingRowToApi } from '../mappers/bookingMapper.js';
+import { isRefundPending, mapBookingRowToApi } from '../mappers/bookingMapper.js';
 import { mapTurfRowToApi } from '../mappers/turfMapper.js';
 import { getUserActivities } from '../utils/activityLogger.js';
 import { formatDate } from '../utils/dateFormatter.js';
@@ -40,7 +40,7 @@ router.get('/overview', asyncHandler(async (req, res) => {
 
   const [bookings, activeTurfs, turfOwners, regularUsers] = await Promise.all([
     fetchAll(() => supabaseAdmin
-      .from('bookings').select('id, total_amount, payment_status, created_at').order('created_at').order('id')),
+      .from('bookings').select('id, total_amount, payment_status, booking_status, refund_amount, created_at').order('created_at').order('id')),
     countRows(supabaseAdmin.from('turfs').select('id', { count: 'exact', head: true })),
     countRows(profiles().eq('role', 'admin')),
     countRows(profiles().eq('role', 'user')),
@@ -49,7 +49,7 @@ router.get('/overview', asyncHandler(async (req, res) => {
   const today = todayAtTurf();
   const isToday = (b) => dateAtTurf(b.created_at) === today;
   const revenue = (list) => list
-    .filter((b) => b.payment_status === 'completed')
+    .filter((b) => b.payment_status === 'completed' && !isRefundPending(b))
     .reduce((sum, b) => sum + Number(b.total_amount), 0)
     .toFixed(2);
 

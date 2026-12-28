@@ -1,7 +1,10 @@
 import express from 'express';
 import { fetchAll, supabaseAdmin } from '../config/database.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
+import { razorpay } from '../config/razorpay.js';
 import { auth } from '../middleware/auth.js';
+import { sendBookingEmail } from '../services/emailService.js';
+import { refundBooking } from '../services/paymentService.js';
 import { appendUserActivity } from '../utils/activityLogger.js';
 import { canCancelBooking } from '../utils/timeUtils.js';
 
@@ -91,6 +94,51 @@ router.post('/mark-owner-paid', auth('superadmin'), asyncHandler(async (req, res
     actualAmount,
     bookingsCount: settled.length,
   });
+}));
+
+// Cancelled bookings whose refund Razorpay has not accepted yet
+const pendingRefunds = () => supabaseAdmin
+  .from('bookings')
+  .select('*')
+  .eq('booking_status', 'cancelled')
+  .eq('payment_status', 'completed')
+  .gt('refund_amount', 0);
+
+router.get('/pending-refunds', auth('superadmin'), asyncHandler(async (req, res) => {
+  const bookings = await fetchAll(() => pendingRefunds().order('cancelled_at').order('id'));
+  res.json({
+    refunds: bookings.map((b) => ({
+      bookingId: b.id,
+      userName: b.user_name,
+      userEmail: b.user_email,
+      turfName: b.turf_name,
+      amount: Number(b.refund_amount),
+      cancelledAt: b.cancelled_at,
+      razorpayPaymentId: b.razorpay_payment_id,
+    })),
+  });
+}));
+
+router.post('/pending-refunds/:id/retry', auth('superadmin'), asyncHandler(async (req, res) => {
+  if (!razorpay) return res.status(503).json({ message: 'Payment service is not configured' });
+  const { data: booking, error } = await pendingRefunds().eq('id', req.params.id).maybeSingle();
+  if (error) throw error;
+  if (!booking) return res.status(409).json({ message: 'This refund is no longer pending. Please refresh.' });
+
+  let refunded;
+  try {
+    refunded = await refundBooking(booking);
+  } catch (err) {
+    console.error(`Refund still pending for booking ${booking.id}:`, err);
+    return res.status(502).json({ message: err.message });
+  }
+  await sendBookingEmail(refunded, 'refunded');
+  await appendUserActivity(req.user.id, {
+    type: 'superadmin_retry_refund',
+    message: `Refunded ₹${Number(booking.refund_amount)} for a cancelled booking`,
+    details: { bookingId: booking.id },
+  });
+  res.json({ message: 'Refund sent' });
 }));
 
 export default router;

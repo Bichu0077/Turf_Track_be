@@ -41,7 +41,7 @@ supabase/    database migrations
 
 **Payments.** An online booking is saved only after payment. The browser (`/verify`) and Razorpay (`/webhook`) both report a payment, and `fulfilOrder` handles either in any order, giving one booking per payment. If the slot was taken meanwhile, the customer is refunded automatically.
 
-**Refunds.** Cancelling at least 2 hours before the start refunds in full. If Razorpay refuses, the booking stays confirmed so the customer can try again.
+**Refunds.** Cancelling at least 2 hours before the start refunds in full. If Razorpay refuses, for example because the account balance is too low, the booking is still cancelled and the refund is listed as pending for the super admin to retry.
 
 **Time.** Bookings are in Indian time (`+05:30`), whatever timezone the server uses.
 
@@ -77,7 +77,7 @@ Send `Authorization: Bearer <token>` where a role is listed. Errors are `{ "mess
 | `POST /api/payments/create-booking-with-payment`, `/create-order`, `/:id/pay-later`, `/verify` | Signed in |
 | `POST /api/payments/webhook` | Razorpay signature |
 | `GET /api/superadmin/overview`, `/bookings`, `/payments`, `/turfs`, `/users`, `/activity-logs` | Super admin |
-| `GET /api/superadmin/export/:type`, `/pending-transfers`, `POST /mark-owner-paid` | Super admin |
+| `GET /api/superadmin/export/:type`, `/pending-transfers`, `/pending-refunds`, `POST /mark-owner-paid`, `/pending-refunds/:id/retry` | Super admin |
 
 ## Known limits
 

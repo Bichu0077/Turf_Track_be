@@ -172,6 +172,7 @@ describe('refunds', () => {
     assert.equal(api.payments.payments.get(payment.razorpay_payment_id).status, 'refunded');
     assert.match((await api.booking(booking.id)).razorpay_refund_id, /^rfnd_/);
     assert.match(api.mail.inbox.at(-1).text, /Refund: Rs. 2000/);
+    assert.equal(res.body.booking.refundPending, false);
   });
 
   test('are sent once when cancel is pressed twice', async () => {
@@ -182,17 +183,44 @@ describe('refunds', () => {
     assert.equal(api.payments.state.refundCalls, before + 1);
   });
 
-  test('keep the booking if Razorpay refuses, so it can be tried again', async () => {
-    const { booking } = await paidBooking();
-    api.payments.state.refundsFail = true;
+  test('stay pending if Razorpay refuses, until the super admin sends them', async () => {
+    const admin = await api.createUser('superadmin');
+    const pending = async () => (await api.get('/api/superadmin/pending-refunds', admin.token)).body.refunds;
+    const retry = (id, token = admin.token) => api.post(`/api/superadmin/pending-refunds/${id}/retry`, token);
+    const revenue = async () => Number((await api.get('/api/superadmin/overview', admin.token)).body.stats.totalRevenue);
+    const revenueBefore = await revenue();
+    const { payment, booking } = await paidBooking();
     try {
-      assert.equal((await cancel(booking.id)).status, 502);
+      api.payments.state.refundsFail = true;
+      const res = await cancel(booking.id);
+      assert.equal(res.status, 200);
+      assert.equal(res.body.booking.bookingStatus, 'cancelled');
+      assert.equal(res.body.booking.refundPending, true);
+      assert.match(api.mail.inbox.at(-1).text, /Refund pending: Rs. 2000/);
+
+      // The slot is free, the money is not counted as earned, and the record cannot be deleted
+      assert.equal((await order()).status, 200);
+      assert.equal(await revenue(), revenueBefore);
+      assert.match((await api.del(`/api/turfs/${turf.id}`, owner.token)).body.message, /waiting for a refund/);
+
+      const [refund] = await pending();
+      assert.equal(refund.bookingId, booking.id);
+      assert.equal(refund.amount, 2000);
+      const refused = await retry(booking.id);
+      assert.equal(refused.status, 502);
+      assert.match(refused.body.message, /Refund could not be processed/);
+      assert.equal((await pending()).length, 1);
     } finally { api.payments.state.refundsFail = false; }
-    const row = await api.booking(booking.id);
-    assert.equal(row.booking_status, 'confirmed');
-    assert.equal(row.payment_status, 'completed');
-    assert.equal(row.cancelled_at, null);
-    assert.equal((await cancel(booking.id)).body.booking.paymentStatus, 'refunded');
+
+    assert.equal((await retry(booking.id, owner.token)).status, 403);
+    assert.equal((await api.get('/api/superadmin/pending-refunds', user.token)).status, 403);
+    assert.equal((await retry(booking.id)).status, 200);
+    assert.equal(api.payments.payments.get(payment.razorpay_payment_id).status, 'refunded');
+    assert.equal((await api.booking(booking.id)).payment_status, 'refunded');
+    assert.match(api.mail.inbox.at(-1).text, /Your refund has been sent[^]*Refund: Rs. 2000/);
+    assert.deepEqual(await pending(), []);
+    assert.equal((await retry(booking.id)).status, 409);
+    await api.db.query("update profiles set role = 'user' where id = $1", [admin.id]); // only one super admin is allowed
   });
 
   test('are not given less than 2 hours before the start', async (t) => {
