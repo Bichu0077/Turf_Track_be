@@ -1,21 +1,26 @@
-import crypto from 'crypto';
-import { userActivities } from '../config/constants.js';
+import { supabaseAdmin } from '../config/database.js';
 
 /**
- * Append user activity log
+ * Append user activity log. A failure here never fails the action being logged.
  */
-export function appendUserActivity(userId, activity) {
-  const maxItems = 100;
-  const list = userActivities.get(userId) || [];
-  const entry = {
-    id: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
-    type: activity.type,
-    message: activity.message,
-    details: activity.details || {},
-    createdAt: new Date().toISOString()
-  };
-  list.unshift(entry);
-  if (list.length > maxItems) list.length = maxItems;
-  userActivities.set(userId, list);
-  return entry;
+export async function appendUserActivity(userId, { type, message, details = {} }) {
+  const { error } = await supabaseAdmin.from('user_activities').insert({ user_id: userId, type, message, details });
+  if (error) console.error('Could not save activity:', error.message);
+}
+
+/**
+ * Get a user's latest activity, newest first
+ */
+export async function getUserActivities(userId, limit) {
+  const { data, error } = await supabaseAdmin
+    .from('user_activities')
+    .select('id, type, message, details, created_at')
+    .eq('user_id', userId)
+    .order('created_at', { ascending: false })
+    .limit(Math.min(100, Math.max(1, Math.floor(Number(limit)) || 20)));
+  if (error) {
+    console.error('Could not load activity:', error.message);
+    return [];
+  }
+  return data.map(({ created_at: createdAt, ...rest }) => ({ ...rest, createdAt }));
 }

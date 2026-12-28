@@ -9,7 +9,6 @@ if (razorpayKeyId && razorpayKeySecret) {
     key_id: razorpayKeyId,
     key_secret: razorpayKeySecret,
   });
-  console.log('Razorpay initialized successfully');
 } else {
   console.warn('Razorpay configuration missing. Payment features will be disabled.');
 }

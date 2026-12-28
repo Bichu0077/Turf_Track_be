@@ -1,22 +1,8 @@
 /**
- * Helper function to format dates consistently
+ * Convert a date to ISO format, or null if it is missing or invalid
  */
-export function formatDate(dateString) {
-  if (!dateString) {
-    console.log('[formatDate] No date string provided');
-    return null;
-  }
-  try {
-    const date = new Date(dateString);
-    if (isNaN(date.getTime())) {
-      console.log('[formatDate] Invalid date:', dateString);
-      return null;
-    }
-    const formatted = date.toISOString();
-    console.log('[formatDate] Formatted date:', dateString, '->', formatted);
-    return formatted;
-  } catch (error) {
-    console.error('[formatDate] Error formatting date:', error, 'Input:', dateString);
-    return null;
-  }
+export function formatDate(value) {
+  if (!value) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
 }
