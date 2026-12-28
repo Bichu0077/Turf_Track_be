@@ -83,4 +83,3 @@ Send `Authorization: Bearer <token>` where a role is listed. Errors are `{ "mess
 
 - Request limits (sign-in, bookings) are counted in each server's memory. On a serverless host they are looser than the numbers suggest; a shared store such as Redis would fix that.
 - Turf images are stored in the database as base64. Supabase Storage would be faster.
-- Payouts to owners are recorded here, but the money is sent by hand.
