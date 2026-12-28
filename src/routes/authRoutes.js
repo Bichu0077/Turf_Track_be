@@ -129,7 +129,6 @@ router.post('/register/verify', async (req, res) => {
       } 
     };
     
-    console.log("[POST /api/auth/register/verify] user response:", userResponse);
     res.json(userResponse);
   } catch (e) {
     console.error(e);
@@ -246,7 +245,6 @@ router.post('/login', async (req, res) => {
       } 
     };
     
-    console.log("[POST /api/auth/login] user response:", userResponse);
     res.json(userResponse);
   } catch (e) {
     res.status(500).json({ message: 'Server error' });
